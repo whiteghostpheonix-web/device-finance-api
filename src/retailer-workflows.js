@@ -64,6 +64,13 @@ async function saveMedia(env, appId, data, key) {
   await env.MEDIA_BUCKET.put(path,bytes,{httpMetadata:{contentType:m[1]}}); return path;
 }
 function cleanText(v,max=250){return String(v||'').trim().slice(0,max);}
+function isValidImei(value) {
+ const imei=String(value||'').trim();
+ if(!/^\d{15}$/.test(imei))return false;
+ let sum=0;
+ for(let i=0;i<imei.length;i++){let digit=Number(imei[i]);if(i%2===1){digit*=2;if(digit>9)digit-=9;}sum+=digit;}
+ return sum%10===0;
+}
 
 export async function handleRetailerWorkflowRoute(request,env) {
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/',method=request.method,origin=request.headers.get('Origin')||'';
@@ -113,14 +120,19 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(!cleanText(c.full_name)||!cleanText(c.nin))bad('Customer full name and NIN are required');
     if(!/^(CM|CF)[A-Z0-9]{12}$/.test(cleanText(c.nin,30).toUpperCase()))bad('Enter a valid Uganda NIN (CM/CF plus 12 characters)');
     if(g.length>2||g.some(x=>(cleanText(x.full_name)||cleanText(x.phone))&&(!cleanText(x.full_name)||!cleanText(x.phone))))bad('Complete both name and phone for each guarantor you enter');
-    if(!/^\d{10,17}$/.test(cleanText(d.imei,20)))bad('Enter a valid device IMEI');
+    const imei=cleanText(d.imei,20);
+    if(!isValidImei(imei))bad('Enter a valid 15-digit IMEI with a correct checksum');
+    const registered=await env.DB.prepare('SELECT imei FROM devices WHERE imei=? LIMIT 1').bind(imei).first();
+    if(registered)bad('This IMEI is already registered',409);
+    const existingApplication=await env.DB.prepare("SELECT id FROM retailer_applications WHERE json_extract(device_json,'$.imei')=? AND status IN ('pending','approved','registered') LIMIT 1").bind(imei).first();
+    if(existingApplication)bad('This IMEI already has an application awaiting review or registration',409);
     const catalog=await env.DB.prepare('SELECT * FROM retailer_catalog_devices WHERE id=? AND active=1').bind(deviceId).first();if(!catalog)bad('Selected device is not available');
     const plan=await env.DB.prepare(`SELECT p.* FROM payment_plans p JOIN retailer_catalog_device_plans v ON v.plan_id=p.id WHERE p.id=? AND v.catalog_device_id=? AND v.visible=1`).bind(planId,deviceId).first();if(!plan)bad('Selected plan is not visible for this device');
     const rate=await env.DB.prepare('SELECT rate_percent FROM retailer_device_plan_rates WHERE retailer_email=? AND catalog_device_id=? AND plan_id=? AND active=1').bind(email,deviceId,planId).first();if(!rate)bad('Commission rate has not been configured for this retailer, device and plan',409);
     const ratePercent=Number(rate.rate_percent||0),commission=Math.round(Number(catalog.selling_price_ugx)*ratePercent/100),id=uuid();
     const customer={full_name:cleanText(c.full_name),phone:cleanText(c.phone,40),nin:cleanText(c.nin,30).toUpperCase(),dob:cleanText(c.dob,20),address:cleanText(c.address,500),occupation:cleanText(c.occupation,120),monthly_income:Number(c.monthly_income||0),media:{}};
     const guarantors=g.map(x=>({full_name:cleanText(x.full_name),phone:cleanText(x.phone,40),nin:cleanText(x.nin,30).toUpperCase(),relationship:cleanText(x.relationship,80),address:cleanText(x.address,500),occupation:cleanText(x.occupation,120),media:{}}));
-    const dev={imei:cleanText(d.imei,20),device_model:catalog.device_model,device_type:catalog.device_type,color:cleanText(d.color,60),catalog_device_id:deviceId};
+    const dev={imei,device_model:catalog.device_model,device_type:catalog.device_type,color:cleanText(d.color,60),catalog_device_id:deviceId};
     const mediaFields=[['customer_photo',c.photo_base64,customer.media],['customer_photo_with_retailer',c.photo_with_reseller_base64,customer.media],['customer_nin_front',c.id_front_base64,customer.media],['customer_nin_back',c.id_back_base64,customer.media],['device_photo',d.photo_base64||c.device_photo_base64,customer.media]];
     for(let i=0;i<g.length;i++){mediaFields.push([`guarantor${i+1}_photo`,g[i].photo_base64,guarantors[i].media],[`guarantor${i+1}_nin`,g[i].id_front_base64,guarantors[i].media]);}
     for(const [key,value,target] of mediaFields){const stored=await saveMedia(env,id,value,key);if(stored)target[key]=stored;}
