@@ -53,6 +53,19 @@ async function logAudit(env, entity, entity_id, action, details) {
   } catch (_) {}
 }
 
+// Validate a 15-digit IMEI using the standard Luhn check digit.
+function isValidImei(value) {
+  const imei = String(value || '').trim();
+  if (!/^\d{15}$/.test(imei)) return false;
+  let sum = 0;
+  for (let i = 0; i < imei.length; i += 1) {
+    let digit = Number(imei[i]);
+    if (i % 2 === 1) { digit *= 2; if (digit > 9) digit -= 9; }
+    sum += digit;
+  }
+  return sum % 10 === 0;
+}
+
 // Generate a short payment code for a device (6 chars: SG + 4 alphanumeric)
 function generatePaymentCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -444,8 +457,12 @@ export default {
         const planId = body.pending_plan_id ? Number(body.pending_plan_id) : null;
         const startDate = String(body.start_date || new Date().toISOString().slice(0, 10));
 
-        // Accept a real IMEI or an Android ID used by QR provisioning; reject unsafe/ambiguous identifiers.
-        if (!/^[A-Za-z0-9._:-]{6,32}$/.test(imei)) return json({ error: 'Enter a valid IMEI or Android ID (6–32 letters or numbers)' }, 400);
+        // Keep Android-ID provisioning support, but require numeric IMEIs to be 15 digits with a valid Luhn check digit.
+        if (/^\d+$/.test(imei)) {
+          if (!isValidImei(imei)) return json({ error: 'Enter a valid 15-digit IMEI with a correct checksum, or use the Android ID' }, 400);
+        } else if (!/^[A-Za-z0-9._:-]{6,32}$/.test(imei)) {
+          return json({ error: 'Enter a valid IMEI or Android ID (6–32 letters or numbers)' }, 400);
+        }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || Number.isNaN(Date.parse(startDate + 'T00:00:00Z')) || new Date(startDate + 'T00:00:00.000Z').toISOString().slice(0, 10) !== startDate) {
           return json({ error: 'Enter a valid first installment date' }, 400);
         }
