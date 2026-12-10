@@ -336,6 +336,229 @@ async function processIncomingPayment(env, {
   };
 }
 
+async function handleRohoPayWebhook(request, env, url) {
+  const rawBody = await request.text();
+  const signature = request.headers.get('X-RohoPay-Signature') || '';
+  if (!await verifyRohoWebhook(env, rawBody, signature)) {
+    return json({ error: 'Invalid signature' }, 401);
+  }
+
+  let envelope;
+  try {
+    envelope = JSON.parse(rawBody);
+  } catch (_) {
+    return json({ error: 'Invalid webhook JSON' }, 400);
+  }
+  const eventId = String(request.headers.get('X-RohoPay-Event-Id') || envelope.id || '').trim();
+  if (!eventId || eventId.length > 160) {
+    return json({ error: 'Missing or invalid provider event ID' }, 400);
+  }
+
+  const data = envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
+    ? envelope.data : envelope;
+  const eventType = String(envelope.type || envelope.event || '').trim().toLowerCase();
+  const providerStatus = String(data.status || envelope.status || '').trim().toLowerCase();
+  const merchantRef = String(
+    data.reference || data.merchant_reference || data.internal_reference ||
+    envelope.reference || envelope.merchant_reference || url.searchParams.get('ref') || ''
+  ).trim();
+  if (!merchantRef) return json({ error: 'Missing payment reference' }, 400);
+
+  const txn = await env.DB.prepare(\`
+    SELECT id, device_imei, amount_ugx, status, org_id
+    FROM transactions
+    WHERE reference = ? AND LOWER(COALESCE(provider, '')) = 'rohopay'
+    LIMIT 1
+  \`).bind(merchantRef).first();
+  if (!txn) {
+    await logAudit(env, 'payment', merchantRef, 'callback_unmatched', {
+      provider: 'rohopay', event_id: eventId,
+    });
+    return json({ received: true, matched: false }, 202);
+  }
+  if (txn.status === 'completed') return json({ received: true, duplicate: true });
+  if (txn.status === 'failed') return json({ received: true, payment_status: 'failed' });
+
+  const successEvents = new Set(['payment.succeeded', 'deposit.successful', 'payment.successful']);
+  const failureEvents = new Set(['payment.failed', 'deposit.failed']);
+  const successStatuses = new Set(['succeeded', 'successful', 'success', 'completed', 'paid']);
+  const failureStatuses = new Set(['failed', 'cancelled', 'canceled', 'rejected', 'expired']);
+  const successful = successEvents.has(eventType) && successStatuses.has(providerStatus);
+  const failed = failureEvents.has(eventType) && failureStatuses.has(providerStatus);
+  if (!successful && !failed) {
+    return json({ received: true, payment_status: 'pending' }, 202);
+  }
+
+  const providerTransactionId = String(
+    data.id || data.transaction_id || envelope.transaction_id || ''
+  ).trim().slice(0, 160);
+  if (successful && !providerTransactionId) {
+    return json({ error: 'Provider transaction ID is missing' }, 409);
+  }
+
+  let allocations = [];
+  let receivedAmount = 0;
+  if (successful) {
+    const currency = String(data.currency || envelope.currency || '').trim().toUpperCase();
+    receivedAmount = Math.round(Number(data.amount ?? data.amount_ugx ?? envelope.amount ?? envelope.amount_ugx));
+    const expectedAmount = Math.round(Number(txn.amount_ugx || 0));
+    if (currency !== 'UGX' || !Number.isFinite(receivedAmount) ||
+        receivedAmount <= 0 || receivedAmount !== expectedAmount) {
+      await logAudit(env, 'payment', txn.id, 'callback_amount_or_currency_mismatch', {
+        expected_amount_ugx: expectedAmount,
+        received_amount_ugx: Number.isFinite(receivedAmount) ? receivedAmount : null,
+        currency: currency || null,
+        event_id: eventId,
+      });
+      return json({ error: 'Payment amount or currency does not match the pending order' }, 409);
+    }
+
+    const unpaid = await env.DB.prepare(\`
+      SELECT id, installment_number, amount_due_ugx, amount_paid_ugx, status
+      FROM schedules
+      WHERE device_imei = ? AND org_id IS ? AND status != 'paid'
+      ORDER BY installment_number ASC
+    \`).bind(txn.device_imei, txn.org_id || null).all();
+
+    let remaining = receivedAmount;
+    for (const item of unpaid.results || []) {
+      if (remaining <= 0) break;
+      const due = Number(item.amount_due_ugx || 0);
+      const alreadyPaid = Number(item.amount_paid_ugx || 0);
+      const applied = Math.min(remaining, Math.max(0, due - alreadyPaid));
+      if (applied <= 0) continue;
+      const newPaid = alreadyPaid + applied;
+      const newStatus = newPaid >= due ? 'paid' : (item.status === 'overdue' ? 'overdue' : 'pending');
+      allocations.push({ id: item.id, applied, newPaid, newStatus });
+      remaining -= applied;
+    }
+    if (remaining > 0 || allocations.length === 0) {
+      await logAudit(env, 'payment', txn.id, 'callback_unallocated_amount', {
+        event_id: eventId, unallocated_amount_ugx: remaining,
+      });
+      return json({ error: 'Payment cannot be fully allocated to this device schedule' }, 409);
+    }
+  }
+
+  // Claim the transaction. A stale processing claim can be retried after two minutes.
+  const claim = await env.DB.prepare(\`
+    UPDATE transactions SET status = 'processing', updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND (
+      status = 'pending' OR
+      (status = 'processing' AND COALESCE(updated_at, '1970-01-01') < datetime('now', '-2 minutes'))
+    )
+  \`).bind(txn.id).run();
+  if (Number(claim.meta?.changes || 0) === 0) {
+    const latest = await env.DB.prepare('SELECT status FROM transactions WHERE id = ?').bind(txn.id).first();
+    if (latest?.status === 'completed') return json({ received: true, duplicate: true });
+    return json({ received: true, payment_status: latest?.status || 'pending' }, 202);
+  }
+
+  const safePayload = JSON.stringify({
+    id: eventId,
+    type: eventType,
+    data: {
+      id: providerTransactionId || null,
+      reference: merchantRef,
+      amount: successful ? receivedAmount : null,
+      currency: successful ? 'UGX' : null,
+      status: providerStatus,
+    },
+  });
+  await env.DB.prepare(\`
+    INSERT OR IGNORE INTO webhook_events (provider, event_id, event_type, payload, processed_at)
+    VALUES ('rohopay', ?, ?, ?, NULL)
+  \`).bind(eventId, eventType, safePayload).run();
+  const eventRow = await env.DB.prepare(\`
+    SELECT id, processed_at, payload FROM webhook_events
+    WHERE provider = 'rohopay' AND event_id = ? LIMIT 1
+  \`).bind(eventId).first();
+  if (!eventRow) return json({ error: 'Could not record provider event' }, 500);
+  if (eventRow.processed_at) {
+    await env.DB.prepare(\`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'processing'\`).bind(txn.id).run();
+    return json({ received: true, duplicate: true });
+  }
+  if (eventRow.payload) {
+    try {
+      const prior = JSON.parse(eventRow.payload);
+      const priorReference = prior?.data?.reference;
+      if (priorReference && priorReference !== merchantRef) {
+        await env.DB.prepare(\`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'processing'\`).bind(txn.id).run();
+        return json({ error: 'Provider event ID is already associated with another reference' }, 409);
+      }
+    } catch (_) {}
+  }
+
+  if (failed) {
+    await env.DB.batch([
+      env.DB.prepare(\`
+        UPDATE transactions SET status = 'failed', provider = 'rohopay',
+          provider_tx_id = COALESCE(?, provider_tx_id), provider_payload = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'processing'
+      \`).bind(providerTransactionId || null, safePayload, txn.id),
+      env.DB.prepare(\`
+        UPDATE webhook_events SET processed_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND processed_at IS NULL
+      \`).bind(eventRow.id),
+    ]);
+    await logAudit(env, 'payment', txn.id, 'rohopay_payment_failed', {
+      provider_reference: merchantRef, event_id: eventId, provider_status: providerStatus,
+    });
+    return json({ received: true, payment_status: 'failed' });
+  }
+
+  const statements = [];
+  for (const allocation of allocations) {
+    statements.push(env.DB.prepare(\`
+      UPDATE schedules SET amount_paid_ugx = ?, status = ?
+      WHERE id = ? AND device_imei = ? AND org_id IS ?
+    \`).bind(allocation.newPaid, allocation.newStatus, allocation.id, txn.device_imei, txn.org_id || null));
+    statements.push(env.DB.prepare(\`
+      INSERT INTO payment_matches
+        (webhook_event_id, device_imei, schedule_id, match_method, amount_ugx, status, org_id)
+      VALUES (?, ?, ?, 'rohopay_reference', ?, ?, ?)
+    \`).bind(eventRow.id, txn.device_imei, allocation.id, allocation.applied, allocation.newStatus, txn.org_id || null));
+  }
+  statements.push(env.DB.prepare(\`
+    UPDATE transactions SET status = 'completed', provider = 'rohopay',
+      schedule_id = ?, provider_tx_id = ?, provider_payload = ?,
+      net_amount = amount_ugx - COALESCE(fee_amount, 0),
+      updated_at = CURRENT_TIMESTAMP, paid_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND status = 'processing'
+  \`).bind(allocations[0].id, providerTransactionId, safePayload, txn.id));
+  statements.push(env.DB.prepare(\`
+    UPDATE webhook_events SET processed_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND processed_at IS NULL
+  \`).bind(eventRow.id));
+  await env.DB.batch(statements);
+
+  const overdueLeft = await env.DB.prepare(\`
+    SELECT COUNT(*) AS count FROM schedules
+    WHERE device_imei = ? AND org_id IS ? AND status = 'overdue'
+  \`).bind(txn.device_imei, txn.org_id || null).first();
+  if (Number(overdueLeft?.count || 0) === 0) {
+    const unlocked = await env.DB.prepare(\`
+      UPDATE devices SET status = 'active'
+      WHERE imei = ? AND org_id IS ? AND status = 'locked'
+    \`).bind(txn.device_imei, txn.org_id || null).run();
+    if (Number(unlocked.meta?.changes || 0) > 0) {
+      await queueCommand(env, txn.device_imei, 'UNLOCK', 'payment_verified');
+    }
+  }
+
+  await logAudit(env, 'payment', txn.id, 'rohopay_payment_confirmed', {
+    device_imei: txn.device_imei,
+    amount_ugx: receivedAmount,
+    provider_reference: merchantRef,
+    event_id: eventId,
+    schedules_updated: allocations.length,
+    overdue_remaining: Number(overdueLeft?.count || 0),
+  });
+  return json({ received: true, payment_status: 'completed' });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -928,7 +1151,7 @@ loadSchedules();
         const device_imei = paymentSession.device_imei;
  
         const device = await env.DB.prepare(
-          `SELECT imei, customer_name, customer_phone, payment_code FROM devices WHERE imei = ?`
+          `SELECT imei, customer_name, customer_phone, payment_code, org_id FROM devices WHERE imei = ?`
         ).bind(device_imei).first();
         if (!device) return json({ error: 'Device not found' }, 404);
  
@@ -937,7 +1160,24 @@ loadSchedules();
            WHERE device_imei = ? AND status IN ('pending','overdue') ORDER BY installment_number ASC`
         ).bind(device_imei).all();
         if (!unpaid.results?.length) return json({ error: 'No outstanding balance' }, 400);
- 
+
+        // Reuse an existing pending attempt rather than creating a second STK charge.
+        const existingPending = await env.DB.prepare(`
+          SELECT reference, status FROM transactions
+          WHERE device_imei = ? AND LOWER(COALESCE(provider, '')) = 'rohopay'
+            AND status IN ('pending', 'processing')
+          ORDER BY id DESC LIMIT 1
+        `).bind(device_imei).first();
+        if (existingPending) {
+          return json({
+            success: true,
+            status: existingPending.status,
+            already_pending: true,
+            message: 'A payment attempt is already being processed. Do not start another payment.',
+            reference: existingPending.reference,
+          });
+        }
+
         const totalOwed = unpaid.results.reduce(
           (sum, s) => sum + (s.amount_due_ugx - (s.amount_paid_ugx || 0)), 0
         );
@@ -962,7 +1202,8 @@ loadSchedules();
         amountToCharge = Math.round(amountToCharge);
         if (amountToCharge < 500) return json({ error: 'Minimum payment is 500 UGX' }, 400);
  
-        const merchantRef = 'SG-' + (device.payment_code || device.imei.slice(-4)) + '-' + Date.now().toString(36).toUpperCase();
+        const merchantRef = 'SG-' + (device.payment_code || device.imei.slice(-4)) + '-' +
+          Date.now().toString(36).toUpperCase() + '-' + crypto.randomUUID().slice(0, 8).toUpperCase();
         
         let rawPhone = phone || device.customer_phone || '';
         rawPhone = rawPhone.replace(/\D/g, ''); 
@@ -980,99 +1221,67 @@ loadSchedules();
           // Persist the pending reference before requesting the STK push so a fast
           // provider callback can always be matched to the correct device.
           const pending = await env.DB.prepare(
-            `INSERT INTO transactions (device_imei, amount_ugx, payment_method, reference, status, provider)
-             VALUES (?, ?, 'RohoPay', ?, 'pending', 'RohoPay')`
-          ).bind(device_imei, amountToCharge, merchantRef).run();
+            `INSERT INTO transactions (device_imei, amount_ugx, payment_method, reference, status, provider, org_id)
+             VALUES (?, ?, 'RohoPay', ?, 'pending', 'rohopay', ?)`
+          ).bind(device_imei, amountToCharge, merchantRef, device.org_id || null).run();
           transactionId = pending.meta?.last_row_id || null;
 
-          await collectPayment(env, {
+          const providerResult = await collectPayment(env, {
             phone: rawPhone,
             amount: amountToCharge,
             currency: 'UGX',
             description: 'Device Installment - ' + device_imei,
             callbackUrl: callbackUrl,
+            idempotencyKey: merchantRef,
           });
-
-          return json({ success: true, message: 'STK Push sent. Check your phone to enter PIN.', reference: merchantRef });
-        } catch (err) {
-          if (transactionId) {
-            await env.DB.prepare(`UPDATE transactions SET status = 'failed', provider_payload = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-              .bind(String(err.message || err).slice(0, 1000), transactionId).run().catch(() => {});
+          const providerData = providerResult && providerResult.data && typeof providerResult.data === 'object'
+            ? providerResult.data : providerResult;
+          const providerStatus = String(providerData?.status || '').toLowerCase();
+          if (['failed', 'rejected', 'cancelled', 'canceled', 'expired'].includes(providerStatus)) {
+            const rejected = new Error('RohoPay did not accept the payment request');
+            rejected.retryable = false;
+            throw rejected;
           }
-          console.error('RohoPay collect error:', err);
-          return json({ error: err.message || 'Failed to initiate RohoPay collection' }, 500);
+          const providerTransactionId = String(providerData?.transaction_id || providerData?.id || '').slice(0, 160) || null;
+          await env.DB.prepare(`UPDATE transactions
+            SET provider_tx_id = COALESCE(?, provider_tx_id), provider_payload = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending'`)
+            .bind(providerTransactionId, JSON.stringify({
+              transaction_id: providerTransactionId,
+              status: providerStatus || 'pending',
+            }), transactionId).run();
+
+          return json({
+            success: true,
+            status: 'pending',
+            message: 'Payment request accepted. Waiting for provider confirmation.',
+            reference: merchantRef,
+          });
+        } catch (err) {
+          const retryable = err?.retryable === true;
+          if (transactionId) {
+            const safeError = retryable ? 'provider_outcome_uncertain' : 'provider_rejected_request';
+            await env.DB.prepare(`UPDATE transactions
+              SET status = ?, provider_payload = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND status = 'pending'`)
+              .bind(retryable ? 'pending' : 'failed', JSON.stringify({ submission: safeError }), transactionId)
+              .run().catch(() => {});
+          }
+          if (retryable && transactionId) {
+            return json({
+              success: true,
+              status: 'pending',
+              message: 'Payment request status is being confirmed. Do not start another payment.',
+              reference: merchantRef,
+            }, 202);
+          }
+          console.error('RohoPay collection request failed');
+          return json({ error: 'RohoPay could not start this payment. Please try again.', status: 'failed' }, 502);
         }
       }
 
-if (path === '/api/rohopay-callback' && request.method === 'POST') {
-        const rawBody = await request.text();
-        const signature = request.headers.get('x-rohopay-signature') || '';
-        const isValid = await verifyRohoWebhook(env, rawBody, signature);
-        if (!isValid) return json({ error: 'Invalid signature' }, 401);
-
-        const payload = JSON.parse(rawBody);
-        const merchantRef = String(payload.reference || payload.merchant_reference || url.searchParams.get('ref') || '');
-        const txn = await env.DB.prepare(`SELECT id, device_imei, amount_ugx, status FROM transactions WHERE reference = ? LIMIT 1`)
-          .bind(merchantRef).first();
-        if (!txn) {
-          await logAudit(env, 'payment', merchantRef || 'unknown', 'callback_unmatched', { provider: 'RohoPay' });
-          return json({ received: true, matched: false });
-        }
-        if (txn.status === 'completed') return json({ received: true, duplicate: true });
-
-        const event = String(payload.event || '').toLowerCase();
-        const providerStatus = String(payload.status || '').toLowerCase();
-        const successful = ['deposit.successful', 'payment.successful', 'charge.successful'].includes(event)
-          && ['successful', 'success', 'completed', 'paid'].includes(providerStatus);
-        if (!successful) {
-          const failed = ['failed', 'cancelled', 'canceled', 'rejected', 'expired'].includes(providerStatus);
-          if (failed) {
-            await env.DB.prepare(`UPDATE transactions SET status = 'failed', provider = 'RohoPay', provider_payload = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-              .bind(rawBody.slice(0, 12000), txn.id).run();
-          }
-          await logAudit(env, 'payment', txn.id, 'callback_not_successful', { event, status: providerStatus });
-          return json({ received: true, payment_status: failed ? 'failed' : 'pending' });
-        }
-
-        const receivedAmount = Math.round(Number(payload.amount || payload.amount_ugx || 0));
-        const expectedAmount = Math.round(Number(txn.amount_ugx || 0));
-        if (!Number.isFinite(receivedAmount) || receivedAmount <= 0 || receivedAmount !== expectedAmount) {
-          await logAudit(env, 'payment', txn.id, 'callback_amount_mismatch', { expected: expectedAmount, received: receivedAmount });
-          return json({ error: 'Payment amount does not match the pending order' }, 409);
-        }
-
-        const unpaid = await env.DB.prepare(`SELECT * FROM schedules WHERE device_imei = ? AND status != 'paid' ORDER BY installment_number ASC`)
-          .bind(txn.device_imei).all();
-        let remaining = receivedAmount;
-        for (const item of unpaid.results || []) {
-          if (remaining <= 0) break;
-          const due = Number(item.amount_due_ugx || 0);
-          const alreadyPaid = Number(item.amount_paid_ugx || 0);
-          const applied = Math.min(remaining, Math.max(0, due - alreadyPaid));
-          if (applied <= 0) continue;
-          const newPaid = alreadyPaid + applied;
-          const newStatus = newPaid >= due ? 'paid' : (item.status === 'overdue' ? 'overdue' : 'pending');
-          await env.DB.prepare('UPDATE schedules SET amount_paid_ugx = ?, status = ? WHERE id = ?')
-            .bind(newPaid, newStatus, item.id).run();
-          remaining -= applied;
-        }
-
-        await env.DB.prepare(`UPDATE transactions SET status = 'completed', provider = 'RohoPay',
-          provider_tx_id = ?, provider_payload = ?, net_amount = amount_ugx - COALESCE(fee_amount, 0),
-          updated_at = CURRENT_TIMESTAMP, paid_at = CURRENT_TIMESTAMP WHERE id = ?`)
-          .bind(String(payload.transaction_id || payload.id || merchantRef).slice(0, 160), rawBody.slice(0, 12000), txn.id).run();
-
-        const overdueLeft = await env.DB.prepare(`SELECT COUNT(*) AS count FROM schedules WHERE device_imei = ? AND status = 'overdue'`)
-          .bind(txn.device_imei).first();
-        if (Number(overdueLeft?.count || 0) === 0) {
-          await env.DB.prepare(`UPDATE devices SET status = 'active' WHERE imei = ?`).bind(txn.device_imei).run();
-          await queueCommand(env, txn.device_imei, 'UNLOCK', 'payment_verified');
-        }
-        await logAudit(env, 'payment', txn.id, 'rohopay_payment_confirmed', {
-          imei: txn.device_imei, amount_ugx: receivedAmount, provider_reference: merchantRef,
-          overdue_remaining: Number(overdueLeft?.count || 0),
-        });
-        return json({ received: true, payment_status: 'completed' });
+      if (path === '/api/rohopay-callback' && request.method === 'POST') {
+        return await handleRohoPayWebhook(request, env, url);
       }
 
       // Public: Processing Confirmation Page
