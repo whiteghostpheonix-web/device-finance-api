@@ -18,3 +18,7 @@ bucket_name = "signal-dpc-apk"
 [[r2_buckets]]
 binding = "MEDIA_BUCKET"
 bucket_name = "signal-dpc-media"
+
+[vars]
+ROHOPAY_ENVIRONMENT = "live"
+ADMIN_EMAILS = "whiteghostpheonix@gmail.com,signalselector@gmail.com"
