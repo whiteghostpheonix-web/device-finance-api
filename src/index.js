@@ -364,12 +364,12 @@ async function handleRohoPayWebhook(request, env, url) {
   ).trim();
   if (!merchantRef) return json({ error: 'Missing payment reference' }, 400);
 
-  const txn = await env.DB.prepare(\`
+  const txn = await env.DB.prepare(`
     SELECT id, device_imei, amount_ugx, status, org_id
     FROM transactions
     WHERE reference = ? AND LOWER(COALESCE(provider, '')) = 'rohopay'
     LIMIT 1
-  \`).bind(merchantRef).first();
+  `).bind(merchantRef).first();
   if (!txn) {
     await logAudit(env, 'payment', merchantRef, 'callback_unmatched', {
       provider: 'rohopay', event_id: eventId,
@@ -413,12 +413,12 @@ async function handleRohoPayWebhook(request, env, url) {
       return json({ error: 'Payment amount or currency does not match the pending order' }, 409);
     }
 
-    const unpaid = await env.DB.prepare(\`
+    const unpaid = await env.DB.prepare(`
       SELECT id, installment_number, amount_due_ugx, amount_paid_ugx, status
       FROM schedules
       WHERE device_imei = ? AND org_id IS ? AND status != 'paid'
       ORDER BY installment_number ASC
-    \`).bind(txn.device_imei, txn.org_id || null).all();
+    `).bind(txn.device_imei, txn.org_id || null).all();
 
     let remaining = receivedAmount;
     for (const item of unpaid.results || []) {
@@ -441,13 +441,13 @@ async function handleRohoPayWebhook(request, env, url) {
   }
 
   // Claim the transaction. A stale processing claim can be retried after two minutes.
-  const claim = await env.DB.prepare(\`
+  const claim = await env.DB.prepare(`
     UPDATE transactions SET status = 'processing', updated_at = CURRENT_TIMESTAMP
     WHERE id = ? AND (
       status = 'pending' OR
       (status = 'processing' AND COALESCE(updated_at, '1970-01-01') < datetime('now', '-2 minutes'))
     )
-  \`).bind(txn.id).run();
+  `).bind(txn.id).run();
   if (Number(claim.meta?.changes || 0) === 0) {
     const latest = await env.DB.prepare('SELECT status FROM transactions WHERE id = ?').bind(txn.id).first();
     if (latest?.status === 'completed') return json({ received: true, duplicate: true });
@@ -465,18 +465,18 @@ async function handleRohoPayWebhook(request, env, url) {
       status: providerStatus,
     },
   });
-  await env.DB.prepare(\`
+  await env.DB.prepare(`
     INSERT OR IGNORE INTO webhook_events (provider, event_id, event_type, payload, processed_at)
     VALUES ('rohopay', ?, ?, ?, NULL)
-  \`).bind(eventId, eventType, safePayload).run();
-  const eventRow = await env.DB.prepare(\`
+  `).bind(eventId, eventType, safePayload).run();
+  const eventRow = await env.DB.prepare(`
     SELECT id, processed_at, payload FROM webhook_events
     WHERE provider = 'rohopay' AND event_id = ? LIMIT 1
-  \`).bind(eventId).first();
+  `).bind(eventId).first();
   if (!eventRow) return json({ error: 'Could not record provider event' }, 500);
   if (eventRow.processed_at) {
-    await env.DB.prepare(\`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
-      WHERE id = ? AND status = 'processing'\`).bind(txn.id).run();
+    await env.DB.prepare(`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'processing'`).bind(txn.id).run();
     return json({ received: true, duplicate: true });
   }
   if (eventRow.payload) {
@@ -484,8 +484,8 @@ async function handleRohoPayWebhook(request, env, url) {
       const prior = JSON.parse(eventRow.payload);
       const priorReference = prior?.data?.reference;
       if (priorReference && priorReference !== merchantRef) {
-        await env.DB.prepare(\`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
-          WHERE id = ? AND status = 'processing'\`).bind(txn.id).run();
+        await env.DB.prepare(`UPDATE transactions SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'processing'`).bind(txn.id).run();
         return json({ error: 'Provider event ID is already associated with another reference' }, 409);
       }
     } catch (_) {}
@@ -493,15 +493,15 @@ async function handleRohoPayWebhook(request, env, url) {
 
   if (failed) {
     await env.DB.batch([
-      env.DB.prepare(\`
+      env.DB.prepare(`
         UPDATE transactions SET status = 'failed', provider = 'rohopay',
           provider_tx_id = COALESCE(?, provider_tx_id), provider_payload = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ? AND status = 'processing'
-      \`).bind(providerTransactionId || null, safePayload, txn.id),
-      env.DB.prepare(\`
+      `).bind(providerTransactionId || null, safePayload, txn.id),
+      env.DB.prepare(`
         UPDATE webhook_events SET processed_at = CURRENT_TIMESTAMP
         WHERE id = ? AND processed_at IS NULL
-      \`).bind(eventRow.id),
+      `).bind(eventRow.id),
     ]);
     await logAudit(env, 'payment', txn.id, 'rohopay_payment_failed', {
       provider_reference: merchantRef, event_id: eventId, provider_status: providerStatus,
@@ -511,38 +511,38 @@ async function handleRohoPayWebhook(request, env, url) {
 
   const statements = [];
   for (const allocation of allocations) {
-    statements.push(env.DB.prepare(\`
+    statements.push(env.DB.prepare(`
       UPDATE schedules SET amount_paid_ugx = ?, status = ?
       WHERE id = ? AND device_imei = ? AND org_id IS ?
-    \`).bind(allocation.newPaid, allocation.newStatus, allocation.id, txn.device_imei, txn.org_id || null));
-    statements.push(env.DB.prepare(\`
+    `).bind(allocation.newPaid, allocation.newStatus, allocation.id, txn.device_imei, txn.org_id || null));
+    statements.push(env.DB.prepare(`
       INSERT INTO payment_matches
         (webhook_event_id, device_imei, schedule_id, match_method, amount_ugx, status, org_id)
       VALUES (?, ?, ?, 'rohopay_reference', ?, ?, ?)
-    \`).bind(eventRow.id, txn.device_imei, allocation.id, allocation.applied, allocation.newStatus, txn.org_id || null));
+    `).bind(eventRow.id, txn.device_imei, allocation.id, allocation.applied, allocation.newStatus, txn.org_id || null));
   }
-  statements.push(env.DB.prepare(\`
+  statements.push(env.DB.prepare(`
     UPDATE transactions SET status = 'completed', provider = 'rohopay',
       schedule_id = ?, provider_tx_id = ?, provider_payload = ?,
       net_amount = amount_ugx - COALESCE(fee_amount, 0),
       updated_at = CURRENT_TIMESTAMP, paid_at = CURRENT_TIMESTAMP
     WHERE id = ? AND status = 'processing'
-  \`).bind(allocations[0].id, providerTransactionId, safePayload, txn.id));
-  statements.push(env.DB.prepare(\`
+  `).bind(allocations[0].id, providerTransactionId, safePayload, txn.id));
+  statements.push(env.DB.prepare(`
     UPDATE webhook_events SET processed_at = CURRENT_TIMESTAMP
     WHERE id = ? AND processed_at IS NULL
-  \`).bind(eventRow.id));
+  `).bind(eventRow.id));
   await env.DB.batch(statements);
 
-  const overdueLeft = await env.DB.prepare(\`
+  const overdueLeft = await env.DB.prepare(`
     SELECT COUNT(*) AS count FROM schedules
     WHERE device_imei = ? AND org_id IS ? AND status = 'overdue'
-  \`).bind(txn.device_imei, txn.org_id || null).first();
+  `).bind(txn.device_imei, txn.org_id || null).first();
   if (Number(overdueLeft?.count || 0) === 0) {
-    const unlocked = await env.DB.prepare(\`
+    const unlocked = await env.DB.prepare(`
       UPDATE devices SET status = 'active'
       WHERE imei = ? AND org_id IS ? AND status = 'locked'
-    \`).bind(txn.device_imei, txn.org_id || null).run();
+    `).bind(txn.device_imei, txn.org_id || null).run();
     if (Number(unlocked.meta?.changes || 0) > 0) {
       await queueCommand(env, txn.device_imei, 'UNLOCK', 'payment_verified');
     }
