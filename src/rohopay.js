@@ -18,8 +18,10 @@ export async function collectPayment(env, { phone, amount, currency = "UGX", des
   } else {
     throw new Error("ROHOPAY_ENVIRONMENT must be explicitly set to sandbox or live");
   }
-  // RohoPay uses one API hostname; the key prefix selects the account environment.
-  const baseUrl = "https://api.rohopay.com";
+  // Keep test credentials on the provider sandbox host; never send them to live.
+  const baseUrl = environment === "sandbox"
+    ? "https://sandbox.api.rohopay.com"
+    : "https://api.rohopay.com";
 
   const payload = { phone, amount, currency, description, callback_url: callbackUrl, payment_method: "mobile_money" };
   const response = await fetch(`${baseUrl}/api/v1/collect`, {
