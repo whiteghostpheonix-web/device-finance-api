@@ -1564,7 +1564,7 @@ if (REF) {
         const imei = decodeURIComponent(path.split('/')[3]);
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
-        const apkKey = 'signal-dpc-v0.2.6.apk';
+        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.5.apk').trim();
         const apkUrl = 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + apkKey;
         const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'DPC APK is not published yet. No enrollment credentials were changed.' }, 404);
