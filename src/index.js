@@ -1290,8 +1290,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         if (transactionType && transactionType !== 'collection') {
           return json({ error: 'Unsupported RohoPay transaction type' }, 400);
         }
-        const isSuccess = (eventName.endsWith('.succeeded') || eventName.endsWith('.successful') || eventName === 'payment.success')
-          && ['success', 'successful', 'succeeded', 'completed'].includes(paymentStatus);
+        const isSuccess = ['success', 'successful', 'succeeded', 'completed'].includes(paymentStatus);
         const isFailure = (eventName.endsWith('.failed') || eventName.endsWith('.expired') || eventName.endsWith('.cancelled'))
           || ['failed', 'failure', 'cancelled', 'canceled', 'expired'].includes(paymentStatus);
 
