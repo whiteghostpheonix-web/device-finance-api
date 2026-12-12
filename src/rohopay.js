@@ -49,7 +49,7 @@ export async function collectPayment(env, { phone, amount, currency = "UGX", des
   const transaction = envelope?.data && typeof envelope.data === "object" ? envelope.data : envelope;
   // The official SDK names the local-facing reference internal_reference.
   // Normalize it to reference so the signed webhook can be matched to our local attempt.
-  const publicReference = transaction?.reference || transaction?.internal_reference || transaction?.provider_reference;
+  const publicReference = transaction?.internal_reference || transaction?.reference || transaction?.provider_reference;
   if (!publicReference) {
     console.error("RohoPay response missing public reference", { status: transaction?.status || null });
     throw new Error("RohoPay response did not include its payment reference");
