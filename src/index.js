@@ -1235,7 +1235,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         const eventName = String(request.headers.get('x-rohopay-event') || payload.type || payload.event || '').toLowerCase();
         const paymentStatus = String(eventData.status || '').toLowerCase();
         const merchantRef = url.searchParams.get('ref');
-        const signedReference = String(eventData.reference || eventData.internal_reference || payload.reference || '').trim();
+        const signedReference = String(eventData.internal_reference || eventData.reference || payload.reference || '').trim();
         if (!merchantRef) return json({ error: 'Missing local payment reference on callback URL' }, 400);
         if (!signedReference) return json({ error: 'Missing signed provider payment reference' }, 400);
         // Event.id is optional in the SDK contract; derive a stable event key when absent.
