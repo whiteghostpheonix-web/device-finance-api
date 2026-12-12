@@ -23,7 +23,7 @@ export async function collectPayment(env, { phone, amount, currency = "UGX", des
     ? "https://sandbox.api.rohopay.com"
     : "https://api.rohopay.com";
 
-  const payload = { phone, amount, currency, description, callback_url: callbackUrl, payment_method: "mobile_money" };
+  const payload = { phone, amount, currency, description, callback_url: callbackUrl };
   const response = await fetch(`${baseUrl}/api/v1/collect`, {
     method: "POST",
     headers: {
