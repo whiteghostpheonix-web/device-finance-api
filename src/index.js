@@ -1232,13 +1232,16 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         // The callback URL is unique to the local payment attempt; the signed body
         // supplies the provider transaction and event identifiers.
         const eventData = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-        const eventId = request.headers.get('x-rohopay-event-id') || payload.id || '';
         const eventName = String(request.headers.get('x-rohopay-event') || payload.type || payload.event || '').toLowerCase();
+        const paymentStatus = String(eventData.status || '').toLowerCase();
         const merchantRef = url.searchParams.get('ref');
         const signedReference = String(eventData.reference || eventData.internal_reference || payload.reference || '').trim();
         if (!merchantRef) return json({ error: 'Missing local payment reference on callback URL' }, 400);
         if (!signedReference) return json({ error: 'Missing signed provider payment reference' }, 400);
-        if (!eventId) return json({ error: 'Missing RohoPay event ID' }, 400);
+        // Event.id is optional in the SDK contract; derive a stable event key when absent.
+        const eventId = request.headers.get('x-rohopay-event-id') || payload.id || payload.event_id ||
+          [eventData.id || eventData.transaction_id || merchantRef, eventName || 'rohopay',
+            paymentStatus || 'unknown', payload.created_at || payload.timestamp || ''].join(':');
 
         const priorEvent = await env.DB.prepare(
           `SELECT id FROM webhook_events WHERE provider = 'rohopay' AND event_id = ? LIMIT 1`
@@ -1270,7 +1273,6 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
           return json({ error: 'Provider reference mismatch' }, 409);
         }
 
-        const paymentStatus = String(eventData.status || '').toLowerCase();
         const rawTransactionType = String(eventData.type || eventData.transaction_type || eventData.tx_type || '').toLowerCase();
         // RohoPay collection callbacks may identify the operation as either "collect" or "collection".
         const transactionType = rawTransactionType === 'collect' ? 'collection' : rawTransactionType;
