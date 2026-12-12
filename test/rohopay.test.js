@@ -36,6 +36,9 @@ test('sandbox collections are sent only to the RohoPay sandbox host', async () =
     }, input);
     assert.equal(calledUrl, 'https://sandbox.api.rohopay.com/api/v1/collect');
     assert.equal(calledOptions.headers['Idempotency-Key'], input.idempotencyKey);
+    const requestBody = JSON.parse(calledOptions.body);
+    assert.equal(requestBody.callback_url, input.callbackUrl);
+    assert.equal(requestBody.payment_method, undefined);
     assert.equal(result.reference, 'TEST-REFERENCE-001');
   } finally {
     globalThis.fetch = originalFetch;
