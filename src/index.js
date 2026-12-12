@@ -490,6 +490,20 @@ export default {
 
       // Admin-managed approved app whitelist for Device Owner lock-task mode.
       const whitelistMatch = path.match(/^\/api\/devices\/(.+)\/whitelist$/);
+      if (whitelistMatch && request.method === 'GET') {
+        const imei = decodeURIComponent(whitelistMatch[1]);
+        const orgId = requestAdmin?.org_id || 'org-signal-electronics';
+        const device = await env.DB.prepare(
+          'SELECT allowed_apps FROM devices WHERE imei = ? AND org_id = ?'
+        ).bind(imei, orgId).first();
+        if (!device) return json({ error: 'Device not found' }, 404);
+        let packages = [];
+        try {
+          const parsed = JSON.parse(device.allowed_apps || '[]');
+          if (Array.isArray(parsed)) packages = parsed.filter(x => typeof x === 'string');
+        } catch (_) {}
+        return json({ success: true, packages });
+      }
       if (whitelistMatch && request.method === 'PUT') {
         const imei = decodeURIComponent(whitelistMatch[1]);
         const body = await request.json().catch(() => ({}));
