@@ -40,6 +40,7 @@ test('sandbox collections are sent only to the RohoPay sandbox host', async () =
     assert.equal(requestBody.callback_url, input.callbackUrl);
     assert.equal(requestBody.payment_method, undefined);
     assert.equal(result.reference, 'TEST-REFERENCE-001');
+    assert.equal(result.transaction_id, 'TEST-TRANSACTION-001');
   } finally {
     globalThis.fetch = originalFetch;
   }
