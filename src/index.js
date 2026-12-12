@@ -5,6 +5,7 @@ import { ensureAdminTables, getRequestAdmin, handleAdminRoute, isAdminProtectedP
 import { handleAdminWorkflowRoute } from './admin-workflows.js';
 import { handleRetailerWorkflowRoute } from './retailer-workflows.js';
 import { handleAdminPlansRoute } from './admin-plans.js';
+import { handleAdminCrudRoute } from './admin-crud.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -384,6 +385,8 @@ export default {
       if (retailerResponse) return retailerResponse;
       const workflowResponse = await handleAdminWorkflowRoute(request, env);
       if (workflowResponse) return workflowResponse;
+      const adminCrudResponse = await handleAdminCrudRoute(request, env, json);
+      if (adminCrudResponse) return adminCrudResponse;
 
       // ── Admin: register a device and optionally create its payment schedule ──
       if (path === '/api/devices' && request.method === 'POST') {
@@ -438,9 +441,10 @@ export default {
         const enrollmentToken = String(body.enrollment_token || makeSecret()).trim().toLowerCase();
         if (!/^[a-f0-9]{64}$/.test(enrollmentToken)) return json({ error: 'Invalid enrollment credential' }, 400);
         const enrollmentTokenHash = await sha256Hex(enrollmentToken);
-        await env.DB.prepare(`INSERT INTO devices (imei, org_id, customer_name, customer_phone, status, reseller_email, payment_code, dpc_token_hash, enrollment_status)
-          VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 'pending')`)
-          .bind(imei, orgId, customerName, customerPhone || null, resellerEmail || null, paymentCode, enrollmentTokenHash).run();
+        const enrollmentExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+        await env.DB.prepare(`INSERT INTO devices (imei, org_id, customer_name, customer_phone, status, reseller_email, payment_code, enrollment_token_hash, enrollment_expires_at, enrollment_status)
+          VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 'pending')`)
+          .bind(imei, orgId, customerName, customerPhone || null, resellerEmail || null, paymentCode, enrollmentTokenHash, enrollmentExpiresAt).run();
 
         let installmentsCreated = 0;
         if (plan) {
@@ -528,10 +532,11 @@ export default {
         const exists = await env.DB.prepare('SELECT imei FROM devices WHERE imei = ? AND org_id = ?').bind(imei, orgId).first();
         if (!exists) return json({ error: 'Device not found' }, 404);
         const enrollmentToken = makeSecret();
-        await env.DB.prepare("UPDATE devices SET dpc_token_hash = ?, enrollment_status = 'pending' WHERE imei = ? AND org_id = ?")
-          .bind(await sha256Hex(enrollmentToken), imei, orgId).run();
+        const enrollmentExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+        await env.DB.prepare("UPDATE devices SET enrollment_token_hash = ?, enrollment_expires_at = ?, dpc_token_hash = NULL, enrollment_status = 'pending' WHERE imei = ? AND org_id = ?")
+          .bind(await sha256Hex(enrollmentToken), enrollmentExpiresAt, imei, orgId).run();
         await logAudit(env, 'device', imei, 'enrollment_token_rotated', {});
-        return json({ success: true, enrollment_token: enrollmentToken });
+        return json({ success: true, enrollment_token: enrollmentToken, enrollment_expires_at: enrollmentExpiresAt });
       }
 
       // OTP-session protected device commands for the browser dashboard.
@@ -633,11 +638,14 @@ export default {
       }
 
       if (path === '/api/apk/latest' && request.method === 'GET') {
-        const apk = await env.APK_BUCKET.get('signal-dpc-v0.2.6.apk');
+        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.6.apk').trim();
+        const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'No verified DPC release is published yet' }, 503);
         const digest = await crypto.subtle.digest('SHA-256', await apk.arrayBuffer());
-        const sha256 = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
-        return json({ version: '0.2.6', version_code: 26, sha256, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/signal-dpc-v0.2.6.apk', released: new Date().toISOString().slice(0, 10) });
+        const digestBytes = new Uint8Array(digest);
+        const sha256 = [...digestBytes].map(b => b.toString(16).padStart(2, '0')).join('');
+        const sha256_base64 = btoa(String.fromCharCode(...digestBytes));
+        return json({ version: '0.2.6', version_code: 26, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
       }
 
       // ── Health ────────────────────────────────
@@ -650,7 +658,7 @@ export default {
         const enrollmentToken = String(body.enrollment_token || '');
         if (!imei || !/^[a-f0-9]{64}$/.test(enrollmentToken)) return json({ error: 'Valid device enrollment details are required' }, 400);
         const device = await env.DB.prepare(
-          `SELECT imei, enrollment_token_hash, enrollment_expires_at, enrollment_status FROM devices WHERE imei = ?`
+          `SELECT imei, org_id, enrollment_token_hash, enrollment_expires_at, enrollment_status FROM devices WHERE imei = ?`
         ).bind(imei).first();
         if (!device || device.enrollment_status === 'enrolled' || !device.enrollment_token_hash) return json({ error: 'Enrollment is not available for this device' }, 403);
         if (device.enrollment_expires_at && new Date(device.enrollment_expires_at).getTime() < Date.now()) return json({ error: 'Enrollment token expired. Ask the administrator to regenerate the QR code.' }, 403);
@@ -660,9 +668,34 @@ export default {
         const tokenHash = await sha256Hex(deviceToken);
         const claim = await env.DB.prepare(
           `UPDATE devices SET dpc_token_hash = ?, enrollment_status = 'enrolled', enrollment_token_hash = NULL,
-           enrollment_expires_at = NULL, last_seen_at = CURRENT_TIMESTAMP WHERE imei = ? AND enrollment_token_hash = ? AND enrollment_status != 'enrolled'`
-        ).bind(tokenHash, imei, suppliedHash).run();
+           enrollment_expires_at = NULL, last_seen_at = CURRENT_TIMESTAMP WHERE imei = ? AND org_id = ? AND enrollment_token_hash = ? AND enrollment_status != 'enrolled'`
+        ).bind(tokenHash, imei, device.org_id, suppliedHash).run();
         if (!claim.meta?.changes) return json({ error: 'Enrollment token has already been used' }, 409);
+        try {
+          const commissionUpdate = await env.DB.prepare(
+            `UPDATE retailer_device_commissions SET provisioned_at = CURRENT_TIMESTAMP
+             WHERE device_imei = ? AND org_id = ? AND provisioned_at IS NULL`
+          ).bind(imei, device.org_id).run();
+          if (commissionUpdate.meta?.changes) {
+            const commission = await env.DB.prepare(
+              `SELECT retailer_email, commission_amount_ugx, device_model FROM retailer_device_commissions
+               WHERE device_imei = ? AND org_id = ? AND provisioned_at IS NOT NULL LIMIT 1`
+            ).bind(imei, device.org_id).first();
+            if (commission) {
+              try {
+                await env.DB.prepare(
+                  `INSERT INTO retailer_notifications(id, retailer_email, kind, message, org_id)
+                   VALUES(?, ?, 'commission_provisioned', ?, ?)`
+                ).bind(crypto.randomUUID(), commission.retailer_email,
+                  `Commission for ${commission.device_model} (${imei}) is now payable after successful DPC provisioning: UGX ${Number(commission.commission_amount_ugx).toLocaleString('en-US')}.`, device.org_id).run();
+              } catch (notificationError) {
+                console.error('Retailer commission notification failed after DPC enrollment', { imei, message: notificationError?.message });
+              }
+            }
+          }
+        } catch (commissionError) {
+          console.error('Retailer commission provisioning update failed after DPC enrollment', { imei, message: commissionError?.message });
+        }
         await logAudit(env, 'device', imei, 'dpc_enrolled', { version: body.dpc_version || null });
         return json({ success: true, device_token: deviceToken, imei });
       }
@@ -675,9 +708,9 @@ export default {
         await env.DB.prepare(
           `UPDATE devices SET fcm_token = COALESCE(?, fcm_token), manufacturer = COALESCE(?, manufacturer),
            model = COALESCE(?, model), android_sdk = COALESCE(?, android_sdk), dpc_version = COALESCE(?, dpc_version),
-           last_seen_at = CURRENT_TIMESTAMP WHERE imei = ?`
+           last_seen_at = CURRENT_TIMESTAMP WHERE imei = ? AND org_id = ?`
         ).bind(body.fcm_token || null, body.manufacturer || null, body.model || null,
-          Number.isInteger(body.sdk) ? body.sdk : null, body.dpc_version || null, imei).run();
+          Number.isInteger(body.sdk) ? body.sdk : null, body.dpc_version || null, imei, device.org_id).run();
         return json({ success: true, imei });
       }
 
@@ -1579,7 +1612,7 @@ if (REF) {
         const imei = decodeURIComponent(path.split('/')[3]);
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
-        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.5.apk').trim();
+        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.6.apk').trim();
         const apkUrl = 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + apkKey;
         const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'DPC APK is not published yet. No enrollment credentials were changed.' }, 404);
@@ -1590,7 +1623,7 @@ if (REF) {
            enrollment_status = 'pending', dpc_token_hash = NULL WHERE imei = ? AND org_id = ?`
         ).bind(enrollmentHash, imei, orgId).run();
         const checksum = await crypto.subtle.digest('SHA-256', await apk.arrayBuffer());
-        const checksumB64 = btoa(String.fromCharCode(...new Uint8Array(checksum))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const checksumB64 = btoa(String.fromCharCode(...new Uint8Array(checksum)));
         const payload = {
           'android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME': 'ug.co.signalelectronics.devicefinance/.SignalDeviceAdminReceiver',
           'android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION': apkUrl,
