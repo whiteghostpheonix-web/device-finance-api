@@ -29,7 +29,7 @@ export async function handleAdminPlansRoute(request, env, json) {
     return json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const targetOrgId = admin.role === 'SUPER_ADMIN' ? String(body.org_id || '').trim() : admin.org_id;
+  const targetOrgId = admin.role === 'SUPER_ADMIN' ? (String(body.org_id || '').trim() || 'org-signal-electronics') : admin.org_id;
   if (!targetOrgId) return json({ error: 'Select an organization for this plan' }, 400);
   const organization = await env.DB.prepare("SELECT id FROM organizations WHERE id = ? AND status = 'active'").bind(targetOrgId).first();
   if (!organization) return json({ error: 'Organization not found or inactive' }, 404);
