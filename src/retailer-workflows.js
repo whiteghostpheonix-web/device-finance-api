@@ -35,7 +35,7 @@ async function ensureSchema(env) {
 `CREATE TABLE IF NOT EXISTS retailer_catalog_device_plans (catalog_device_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, visible INTEGER NOT NULL DEFAULT 1, org_id TEXT, PRIMARY KEY(catalog_device_id,plan_id), FOREIGN KEY(catalog_device_id) REFERENCES retailer_catalog_devices(id), FOREIGN KEY(plan_id) REFERENCES payment_plans(id))`,
 `CREATE TABLE IF NOT EXISTS retailer_device_plan_rates (retailer_email TEXT NOT NULL, catalog_device_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, rate_percent REAL NOT NULL CHECK(rate_percent>=0 AND rate_percent<=100), active INTEGER NOT NULL DEFAULT 1, updated_by TEXT NOT NULL, org_id TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(retailer_email,catalog_device_id,plan_id))`,
 `CREATE TABLE IF NOT EXISTS retailer_applications (id TEXT PRIMARY KEY, retailer_email TEXT NOT NULL, customer_json TEXT NOT NULL, guarantors_json TEXT NOT NULL, device_json TEXT NOT NULL, catalog_device_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, selling_price_ugx INTEGER NOT NULL, commission_rate_percent REAL NOT NULL, estimated_commission_ugx INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','registered')), decision_reason TEXT, reviewed_by TEXT, reviewed_at TEXT, registered_by TEXT, registered_at TEXT, org_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-`CREATE TABLE IF NOT EXISTS retailer_device_commissions (id TEXT PRIMARY KEY, retailer_email TEXT NOT NULL, application_id TEXT NOT NULL UNIQUE, device_imei TEXT NOT NULL UNIQUE, catalog_device_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, device_model TEXT NOT NULL, plan_name TEXT NOT NULL, device_selling_price_ugx INTEGER NOT NULL, rate_percent REAL NOT NULL, commission_amount_ugx INTEGER NOT NULL CHECK(commission_amount_ugx>=0), status TEXT NOT NULL DEFAULT 'earned' CHECK(status IN ('earned','reserved','paid','void')), org_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+`CREATE TABLE IF NOT EXISTS retailer_device_commissions (id TEXT PRIMARY KEY, retailer_email TEXT NOT NULL, application_id TEXT NOT NULL UNIQUE, device_imei TEXT NOT NULL UNIQUE, catalog_device_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, device_model TEXT NOT NULL, plan_name TEXT NOT NULL, device_selling_price_ugx INTEGER NOT NULL, rate_percent REAL NOT NULL, commission_amount_ugx INTEGER NOT NULL CHECK(commission_amount_ugx>=0), status TEXT NOT NULL DEFAULT 'earned' CHECK(status IN ('earned','reserved','paid','void')), provisioned_at TEXT, org_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 `CREATE TABLE IF NOT EXISTS retailer_withdrawals (id TEXT PRIMARY KEY, retailer_email TEXT NOT NULL, amount_ugx INTEGER NOT NULL CHECK(amount_ugx>0), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','paid')), payout_reference TEXT, reviewed_by TEXT, reviewed_at TEXT, org_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 `CREATE TABLE IF NOT EXISTS retailer_notifications (id TEXT PRIMARY KEY, retailer_email TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, org_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 `CREATE INDEX IF NOT EXISTS idx_retailer_apps_email ON retailer_applications(retailer_email,created_at)`,
@@ -52,6 +52,10 @@ async function ensureSchema(env) {
   await env.DB.prepare(`UPDATE retailer_otp_challenges SET org_id=(SELECT r.org_id FROM resellers r WHERE lower(r.email)=retailer_otp_challenges.retailer_email LIMIT 1) WHERE org_id IS NULL`).run();
   for (const table of ['retailer_catalog_devices','retailer_catalog_device_plans','retailer_device_plan_rates','retailer_applications','retailer_device_commissions','retailer_withdrawals','retailer_notifications']) {
     await env.DB.prepare('UPDATE ' + table + " SET org_id='org-signal-electronics' WHERE org_id IS NULL").run();
+  }
+  const commissionCols = await env.DB.prepare('PRAGMA table_info(retailer_device_commissions)').all();
+  if (!(commissionCols.results || []).some(c => c.name === 'provisioned_at')) {
+    await env.DB.prepare('ALTER TABLE retailer_device_commissions ADD COLUMN provisioned_at TEXT').run();
   }
 }
 async function retailerSession(req, env) {
@@ -74,7 +78,9 @@ async function saveMedia(env, appId, data, key) {
   await env.MEDIA_BUCKET.put(path,bytes,{httpMetadata:{contentType:m[1]}}); return path;
 }
 function cleanText(v,max=250){return String(v||'').trim().slice(0,max);}
+function applicationWorkflowStatus(a){if(a.status!=='registered')return a.status;const required=Number(a.has_deposit)===1&&Number(a.deposit_amount||0)>0;const paid=Number(a.first_paid_ugx||0);if(required&&paid<Number(a.deposit_amount))return 'deposit_pending';if(a.enrollment_status==='enrolled')return 'provisioned';if(required)return 'deposit_paid';return 'registered';}
 function validImei(v){const s=cleanText(v,20);if(!/^\d{15}$/.test(s))return false;let sum=0;for(let i=0;i<s.length;i++){let n=Number(s[s.length-1-i]);if(i%2){n*=2;if(n>9)n-=9;}sum+=n;}return sum%10===0;}
+function generatePaymentCode(){const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let code='SG';for(let i=0;i<4;i++)code+=alphabet[Math.floor(Math.random()*alphabet.length)];return code;}
 
 export async function handleRetailerWorkflowRoute(request,env) {
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/',method=request.method,origin=request.headers.get('Origin')||'';
@@ -117,7 +123,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
    }
    if(path==='/api/retailer/plans'&&method==='GET'){
     const deviceId=Number(url.searchParams.get('catalog_device_id')||0);
-    const q=deviceId?await env.DB.prepare(`SELECT p.id,p.plan_name,p.total_amount_ugx,p.frequency FROM payment_plans p JOIN retailer_catalog_device_plans v ON v.plan_id=p.id WHERE v.catalog_device_id=? AND v.visible=1 AND v.org_id=? AND p.org_id=? ORDER BY p.id`).bind(deviceId,orgId,orgId).all():await env.DB.prepare(`SELECT DISTINCT p.id,p.plan_name,p.total_amount_ugx,p.frequency FROM payment_plans p JOIN retailer_catalog_device_plans v ON v.plan_id=p.id WHERE v.visible=1 AND v.org_id=? AND p.org_id=? ORDER BY p.id`).bind(orgId,orgId).all();
+    const q=deviceId?await env.DB.prepare(`SELECT p.id,p.plan_name,p.total_amount_ugx,p.frequency,p.has_deposit,p.deposit_amount,p.deposit_due_days FROM payment_plans p JOIN retailer_catalog_device_plans v ON v.plan_id=p.id WHERE v.catalog_device_id=? AND v.visible=1 AND v.org_id=? AND p.org_id=? ORDER BY p.id`).bind(deviceId,orgId,orgId).all():await env.DB.prepare(`SELECT DISTINCT p.id,p.plan_name,p.total_amount_ugx,p.frequency,p.has_deposit,p.deposit_amount,p.deposit_due_days FROM payment_plans p JOIN retailer_catalog_device_plans v ON v.plan_id=p.id WHERE v.visible=1 AND v.org_id=? AND p.org_id=? ORDER BY p.id`).bind(orgId,orgId).all();
     const plans=[];for(const p of q.results||[]){const d=deviceId?{id:deviceId}:null;const rates=d?await env.DB.prepare('SELECT rate_percent FROM retailer_device_plan_rates WHERE retailer_email=? AND catalog_device_id=? AND plan_id=? AND org_id=? AND active=1').bind(email,d.id,p.id,orgId).first():null;const pct=Number(rates?.rate_percent||0);const price=d?await env.DB.prepare('SELECT selling_price_ugx FROM retailer_catalog_devices WHERE id=? AND org_id=?').bind(d.id,orgId).first():null;plans.push({...p,commission_rate_percent:pct,commission_rate_configured:Boolean(rates),commission_amount_ugx:Math.round(Number(price?.selling_price_ugx||0)*pct/100)});}
     return reply(plans,200,origin);
    }
@@ -138,22 +144,30 @@ export async function handleRetailerWorkflowRoute(request,env) {
     const rate=await env.DB.prepare('SELECT rate_percent FROM retailer_device_plan_rates WHERE retailer_email=? AND catalog_device_id=? AND plan_id=? AND org_id=? AND active=1').bind(email,deviceId,planId,orgId).first();if(!rate)bad('Commission rate has not been configured for this retailer, device and plan',409);
     const ratePercent=Number(rate.rate_percent||0),commission=Math.round(Number(catalog.selling_price_ugx)*ratePercent/100),id=uuid();
     const customer={full_name:cleanText(c.full_name),phone:cleanText(c.phone,40),nin:cleanText(c.nin,30).toUpperCase(),dob:cleanText(c.dob,20),address:cleanText(c.address,500),occupation:cleanText(c.occupation,120),monthly_income:Number(c.monthly_income||0),media:{}};
-    const guarantors=g.map(x=>({full_name:cleanText(x.full_name),phone:cleanText(x.phone,40),nin:cleanText(x.nin,30).toUpperCase(),relationship:cleanText(x.relationship,80),address:cleanText(x.address,500),occupation:cleanText(x.occupation,120),media:{}}));
+    const guarantors=g.map(x=>({full_name:cleanText(x.full_name),phone:cleanText(x.phone,40),relationship:cleanText(x.relationship,80)}));
     const dev={imei:cleanText(d.imei,20),device_model:catalog.device_model,device_type:catalog.device_type,color:cleanText(d.color,60),catalog_device_id:deviceId};
     const mediaFields=[['customer_photo',c.photo_base64,customer.media],['customer_photo_with_retailer',c.photo_with_reseller_base64,customer.media],['customer_nin_front',c.id_front_base64,customer.media],['customer_nin_back',c.id_back_base64,customer.media],['device_photo',d.photo_base64||c.device_photo_base64,customer.media]];
-    for(let i=0;i<g.length;i++){mediaFields.push([`guarantor${i+1}_photo`,g[i].photo_base64,guarantors[i].media],[`guarantor${i+1}_nin`,g[i].id_front_base64,guarantors[i].media]);}
     for(const [key,value,target] of mediaFields){const stored=await saveMedia(env,id,value,key);if(stored)target[key]=stored;}
     await env.DB.prepare(`INSERT INTO retailer_applications(id,retailer_email,customer_json,guarantors_json,device_json,catalog_device_id,plan_id,selling_price_ugx,commission_rate_percent,estimated_commission_ugx,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).bind(id,email,JSON.stringify(customer),JSON.stringify(guarantors),JSON.stringify(dev),deviceId,planId,catalog.selling_price_ugx,ratePercent,commission,orgId).run();
     await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),email,'application_submitted',`Customer application ${id} has been submitted for admin review.`,orgId).run();
     return reply({ok:true,id,commission:{rate_percent:ratePercent,commission_amount_ugx:commission}},201,origin);
    }
    if(path==='/api/retailer/applications'&&method==='GET'){
-    const q=await env.DB.prepare('SELECT a.*,p.plan_name FROM retailer_applications a LEFT JOIN payment_plans p ON p.id=a.plan_id WHERE a.retailer_email=? AND a.org_id=? ORDER BY a.created_at DESC LIMIT 100').bind(email,orgId).all();
-    return reply((q.results||[]).map(a=>({id:a.id,status:a.status,created_at:a.created_at,reviewed_at:a.reviewed_at,denial_reason:a.decision_reason,customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),selling_price_ugx:a.selling_price_ugx},plan:{id:a.plan_id,plan_name:a.plan_name},commission:{rate_percent:a.commission_rate_percent,commission_amount_ugx:a.estimated_commission_ugx}})),200,origin);
+    const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,
+      COALESCE((SELECT s.amount_paid_ugx FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1),0) AS first_paid_ugx,
+      (SELECT s.due_date FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1) AS first_due_date
+      FROM retailer_applications a LEFT JOIN payment_plans p ON p.id=a.plan_id AND p.org_id=a.org_id
+      LEFT JOIN devices d ON d.imei=json_extract(a.device_json,'$.imei') AND d.org_id=a.org_id
+      WHERE a.retailer_email=? AND a.org_id=? ORDER BY a.created_at DESC LIMIT 100`).bind(email,orgId).all();
+    return reply((q.results||[]).map(a=>({id:a.id,status:applicationWorkflowStatus(a),created_at:a.created_at,reviewed_at:a.reviewed_at,denial_reason:a.decision_reason,
+      deposit_amount_ugx:Number(a.has_deposit)===1?Number(a.deposit_amount||0):0,deposit_paid_ugx:Number(a.first_paid_ugx||0),deposit_due_date:a.first_due_date||null,
+      customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),selling_price_ugx:a.selling_price_ugx,payment_code:a.payment_code||null},
+      plan:{id:a.plan_id,plan_name:a.plan_name,has_deposit:Number(a.has_deposit)===1,deposit_amount_ugx:Number(a.deposit_amount||0),deposit_due_days:Number(a.deposit_due_days||0)},
+      commission:{rate_percent:a.commission_rate_percent,commission_amount_ugx:a.estimated_commission_ugx}})),200,origin);
    }
    if(path==='/api/retailer/notifications'&&method==='GET'){const q=await env.DB.prepare('SELECT * FROM retailer_notifications WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC LIMIT 100').bind(email,orgId).all();return reply(q.results||[],200,origin);}
    if(path==='/api/retailer/withdrawals'&&method==='GET'){
-    const commissions=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
+    const commissions=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND provisioned_at IS NOT NULL AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
     const w=await env.DB.prepare('SELECT * FROM retailer_withdrawals WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC').bind(email,orgId).all();
     const reserved=(w.results||[]).filter(x=>['pending','approved','paid'].includes(x.status)).reduce((s,x)=>s+Number(x.amount_ugx),0);
     const earned=Number(commissions?.earned||0);const paid=(w.results||[]).filter(x=>x.status==='paid').reduce((s,x)=>s+Number(x.amount_ugx),0);
@@ -162,7 +176,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
    }
    if(path==='/api/retailer/withdrawals'&&method==='POST'){
     const b=await body(request),amount=Number(b.amount_ugx);if(!Number.isSafeInteger(amount)||amount<=0)bad('Enter a positive whole-number withdrawal amount');
-    const data=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
+    const data=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND provisioned_at IS NOT NULL AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
     const rows=await env.DB.prepare("SELECT COALESCE(SUM(amount_ugx),0) reserved FROM retailer_withdrawals WHERE retailer_email=? AND org_id=? AND status IN ('pending','approved','paid')").bind(email,orgId).first();
     if(amount>Number(data?.earned||0)-Number(rows?.reserved||0))bad('Withdrawal exceeds your available earned commission',409);
     const id=uuid();await env.DB.prepare('INSERT INTO retailer_withdrawals(id,retailer_email,amount_ugx,org_id) VALUES(?,?,?,?)').bind(id,email,amount,orgId).run();
@@ -200,7 +214,13 @@ export async function handleRetailerWorkflowRoute(request,env) {
    await env.DB.prepare(`INSERT INTO retailer_device_plan_rates(retailer_email,catalog_device_id,plan_id,rate_percent,active,updated_by,org_id) VALUES(?,?,?,?,1,?,?) ON CONFLICT(retailer_email,catalog_device_id,plan_id) DO UPDATE SET rate_percent=excluded.rate_percent,active=1,updated_by=excluded.updated_by,org_id=excluded.org_id,updated_at=CURRENT_TIMESTAMP`).bind(email,deviceId,planId,rate,admin.email,retailer.org_id).run();return reply({ok:true},200,origin);
   }
   if(path==='/api/admin/retailer/applications'&&method==='GET'){
-   const q=await env.DB.prepare('SELECT * FROM retailer_applications WHERE (?=1 OR org_id=?) ORDER BY created_at DESC LIMIT 200').bind(orgFilter?1:0,admin.org_id).all();return reply({applications:(q.results||[]).map(a=>({...a,customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:JSON.parse(a.device_json)}))},200,origin);
+   const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,
+     COALESCE((SELECT s.amount_paid_ugx FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1),0) AS first_paid_ugx,
+     (SELECT s.due_date FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1) AS first_due_date
+     FROM retailer_applications a LEFT JOIN payment_plans p ON p.id=a.plan_id AND p.org_id=a.org_id
+     LEFT JOIN devices d ON d.imei=json_extract(a.device_json,'$.imei') AND d.org_id=a.org_id
+     WHERE (?=1 OR a.org_id=?) ORDER BY a.created_at DESC LIMIT 200`).bind(orgFilter?1:0,admin.org_id).all();
+   return reply({applications:(q.results||[]).map(a=>({...a,workflow_status:applicationWorkflowStatus(a),deposit_amount_ugx:Number(a.has_deposit)===1?Number(a.deposit_amount||0):0,deposit_paid_ugx:Number(a.first_paid_ugx||0),deposit_due_date:a.first_due_date||null,customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),payment_code:a.payment_code||null}}))},200,origin);
   }
   const decision=path.match(/^\/api\/admin\/retailer\/applications\/([^/]+)\/decision$/);
   if(decision&&method==='POST'){
@@ -217,19 +237,34 @@ export async function handleRetailerWorkflowRoute(request,env) {
    const p=await env.DB.prepare('SELECT * FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,a.org_id).first();if(!p)bad('Selected plan no longer exists');
    const exists=await env.DB.prepare('SELECT imei FROM devices WHERE imei=?').bind(imei).first();if(exists)bad('This IMEI is already registered',409);
    const installments=await env.DB.prepare('SELECT installment_number,offset_days,amount_ugx FROM plan_installments WHERE plan_id=? AND org_id=? ORDER BY installment_number').bind(a.plan_id,a.org_id).all();
-   const scheduleRows=installments.results?.length?installments.results:Array.from({length:Math.max(1,Math.min(600,Number(p.installment_count)||1))},(_,i)=>({installment_number:i+1,offset_days:(i+1)*(/week/i.test(p.frequency||'')?7:/month/i.test(p.frequency||'')?30:1),amount_ugx:Number(p.amount_per_period)||Math.ceil(Number(p.total_amount_ugx||0)/Math.max(1,Number(p.installment_count)||1))}));
+   let scheduleRows=installments.results||[];
+   if(!scheduleRows.length){
+    const count=Math.max(1,Math.min(2000,Number(p.installment_count||p.period_count||1)));
+    const frequency=String(p.frequency||p.period_type||'monthly').toLowerCase();
+    const stepDays=frequency.includes('week')?7:frequency.includes('month')?0:1;
+    scheduleRows=[];
+    if(Number(p.has_deposit)===1&&Number(p.deposit_amount)>0) scheduleRows.push({installment_number:1,offset_days:Number(p.deposit_due_days||0),amount_ugx:Number(p.deposit_amount)});
+    for(let i=0;i<count;i++) scheduleRows.push({installment_number:scheduleRows.length+1,offset_days:stepDays===0?null:i*stepDays,amount_ugx:Number(p.amount_per_period||Math.ceil(Number(p.total_amount_ugx||0)/count)),month_index:stepDays===0?i:null});
+   }
    const rate=Number(a.commission_rate_percent),amount=Math.round(Number(a.selling_price_ugx)*rate/100),customerMedia=c.media||{},now=new Date();
-   const addDays=(n)=>{const x=new Date(now);x.setDate(x.getDate()+Number(n||0));return x.toISOString().slice(0,10);};
+   const startDate=cleanText(b.start_date,10)||now.toISOString().slice(0,10);
+   if(!/^\d{4}-\d{2}-\d{2}$/.test(startDate)||Number.isNaN(Date.parse(startDate+'T00:00:00.000Z'))||new Date(startDate+'T00:00:00.000Z').toISOString().slice(0,10)!==startDate)bad('Enter a valid first installment date');
+   const baseDate=new Date(startDate+'T00:00:00.000Z');
+   const enrollmentToken=cleanText(b.enrollment_token,64).toLowerCase()||randomToken();if(!/^[a-f0-9]{64}$/.test(enrollmentToken))bad('Invalid enrollment credential');
+   const enrollmentTokenHash=await sha(enrollmentToken),enrollmentExpiresAt=new Date(Date.now()+24*60*60*1000).toISOString();
+   let paymentCode=generatePaymentCode();for(let attempt=0;attempt<10;attempt++){const collision=await env.DB.prepare('SELECT imei FROM devices WHERE payment_code=?').bind(paymentCode).first();if(!collision)break;paymentCode=generatePaymentCode();}
+   const paymentCodeCollision=await env.DB.prepare('SELECT imei FROM devices WHERE payment_code=?').bind(paymentCode).first();if(paymentCodeCollision)bad('Could not generate a unique payment code. Please retry.',503);
+   const dueDate=(row)=>{const due=new Date(baseDate);if(row.month_index!==undefined&&row.month_index!==null){const day=baseDate.getUTCDate();due.setUTCDate(1);due.setUTCMonth(baseDate.getUTCMonth()+Number(row.month_index));const lastDay=new Date(Date.UTC(due.getUTCFullYear(),due.getUTCMonth()+1,0)).getUTCDate();due.setUTCDate(Math.min(day,lastDay));}else due.setUTCDate(due.getUTCDate()+Number(row.offset_days||0));return due.toISOString().slice(0,10);};
    const statements=[
-    env.DB.prepare("INSERT INTO devices(imei,customer_name,customer_phone,status,reseller_email,org_id) VALUES(?,?,?,'active',?,?)").bind(imei,c.full_name,c.phone||null,a.retailer_email,a.org_id),
+    env.DB.prepare("INSERT INTO devices(imei,customer_name,customer_phone,status,reseller_email,org_id,payment_code,enrollment_token_hash,enrollment_expires_at,enrollment_status) VALUES(?,?,?,'active',?,?,?,?,?,'pending')").bind(imei,c.full_name,c.phone||null,a.retailer_email,a.org_id,paymentCode,enrollmentTokenHash,enrollmentExpiresAt),
     env.DB.prepare('INSERT INTO customers(imei,full_name,phone,nin,dob,address,photo_url,photo_with_reseller_url,device_photo_url,id_front_url,id_back_url,occupation,monthly_income,kyc_status,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(imei,c.full_name,c.phone||null,c.nin,c.dob||null,c.address||null,customerMedia.customer_photo||null,customerMedia.customer_photo_with_retailer||null,customerMedia.device_photo||null,customerMedia.customer_nin_front||null,customerMedia.customer_nin_back||null,c.occupation||null,Number(c.monthly_income||0),'pending',a.org_id),
-    ...gs.map((g,i)=>env.DB.prepare('INSERT INTO guarantors(customer_imei,slot,full_name,phone,nin,relationship,address,photo_url,id_front_url,occupation,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)').bind(imei,i+1,g.full_name,g.phone,g.nin||null,g.relationship||null,g.address||null,g.media?.[`guarantor${i+1}_photo`]||null,g.media?.[`guarantor${i+1}_nin`]||null,g.occupation||null,a.org_id)),
-    ...scheduleRows.map(row=>env.DB.prepare("INSERT INTO schedules(device_imei,org_id,plan_id,installment_number,due_date,amount_due_ugx,status) VALUES(?,?,?,?,?,?,'pending')").bind(imei,a.org_id,a.plan_id,row.installment_number,addDays(row.offset_days),row.amount_ugx)),
+    ...gs.map((g,i)=>env.DB.prepare('INSERT INTO guarantors(customer_imei,slot,full_name,phone,relationship,org_id) VALUES(?,?,?,?,?,?)').bind(imei,i+1,g.full_name,g.phone,g.relationship||null,a.org_id)),
+    ...scheduleRows.map(row=>env.DB.prepare("INSERT INTO schedules(device_imei,org_id,plan_id,installment_number,due_date,amount_due_ugx,status) VALUES(?,?,?,?,?,?,'pending')").bind(imei,a.org_id,a.plan_id,row.installment_number,dueDate(row),row.amount_ugx)),
     env.DB.prepare("UPDATE retailer_applications SET status='registered',device_json=?,registered_by=?,registered_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='approved' AND org_id=?").bind(JSON.stringify({...d,imei}),admin.email,id,a.org_id),
     env.DB.prepare('INSERT INTO retailer_device_commissions(id,retailer_email,application_id,device_imei,catalog_device_id,plan_id,device_model,plan_name,device_selling_price_ugx,rate_percent,commission_amount_ugx,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(uuid(),a.retailer_email,id,imei,a.catalog_device_id,a.plan_id,d.device_model,p.plan_name,a.selling_price_ugx,rate,amount,a.org_id),
-    env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'device_registered',`Device ${d.device_model} (${imei}) was registered with ${p.plan_name}. Commission earned: UGX ${amount.toLocaleString('en-US')}.`,a.org_id),
+    env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'device_registered',`Device ${d.device_model} (${imei}) was registered with ${p.plan_name}. Estimated commission: UGX ${amount.toLocaleString('en-US')}; it becomes payable after DPC provisioning is confirmed.`,a.org_id),
    ];
-   await env.DB.batch(statements);return reply({ok:true,device_imei:imei,plan_id:a.plan_id,installments_created:scheduleRows.length,commission_amount_ugx:amount},201,origin);
+   await env.DB.batch(statements);return reply({ok:true,device_imei:imei,plan_id:a.plan_id,installments_created:scheduleRows.length,commission_amount_ugx:amount,payment_code:paymentCode,enrollment_token:enrollmentToken,enrollment_expires_at:enrollmentExpiresAt,start_date:startDate},201,origin);
   }
   if(path==='/api/admin/retailer/commissions'&&method==='GET'){const q=await env.DB.prepare('SELECT * FROM retailer_device_commissions WHERE (?=1 OR org_id=?) ORDER BY created_at DESC LIMIT 500').bind(orgFilter?1:0,admin.org_id).all();return reply({commissions:q.results||[]},200,origin);}
   if(path==='/api/admin/retailer/withdrawals'&&method==='GET'){const q=await env.DB.prepare('SELECT * FROM retailer_withdrawals WHERE (?=1 OR org_id=?) ORDER BY created_at DESC LIMIT 200').bind(orgFilter?1:0,admin.org_id).all();return reply({withdrawals:q.results||[]},200,origin);}
