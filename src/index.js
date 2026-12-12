@@ -41,9 +41,19 @@ async function authenticateDpc(request, env, imei) {
   if (!token || !imei) return null;
   const hash = await sha256Hex(token);
   return await env.DB.prepare(
-    `SELECT imei, status, payment_code, org_id FROM devices
+    `SELECT imei, status, payment_code, org_id, allowed_apps, security_config FROM devices
      WHERE imei = ? AND dpc_token_hash = ? AND enrollment_status = 'enrolled'`
   ).bind(imei, hash).first();
+}
+
+async function authenticateDpcByToken(request, env) {
+  const token = bearerToken(request);
+  if (!token) return null;
+  const hash = await sha256Hex(token);
+  return await env.DB.prepare(
+    `SELECT imei, status, payment_code, org_id, allowed_apps, security_config FROM devices
+     WHERE dpc_token_hash = ? AND enrollment_status = 'enrolled' LIMIT 1`
+  ).bind(hash).first();
 }
 
 async function getPaymentSession(env, token) {
@@ -657,51 +667,99 @@ export default {
         return json({ success: true, imei });
       }
 
-      if (path === '/dpc/heartbeat' && request.method === 'POST') {
+      if ((path === '/dpc/heartbeat' || path === '/api/device/heartbeat') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
-        const device = await authenticateDpc(request, env, imei);
+        const requestedImei = String(body.imei || '').trim();
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
+        const imei = device.imei;
         await env.DB.prepare(
           `UPDATE devices SET last_seen_at = CURRENT_TIMESTAMP, manufacturer = COALESCE(?, manufacturer),
-           model = COALESCE(?, model), android_sdk = COALESCE(?, android_sdk), dpc_version = COALESCE(?, dpc_version) WHERE imei = ?`
+           model = COALESCE(?, model), android_sdk = COALESCE(?, android_sdk), dpc_version = COALESCE(?, dpc_version)
+           WHERE imei = ? AND org_id = ?`
         ).bind(body.manufacturer || null, body.model || null, Number.isInteger(body.sdk) ? body.sdk : null,
-          body.dpc_version || null, imei).run();
+          body.dpc_version || null, imei, device.org_id).run();
         const schedules = await env.DB.prepare(
           `SELECT s.installment_number, s.due_date, s.amount_due_ugx, s.amount_paid_ugx, s.status,
-           (SELECT grace_period_days FROM payment_plans p WHERE p.id = s.plan_id) AS grace_days
-           FROM schedules s WHERE s.device_imei = ? ORDER BY s.installment_number`
-        ).bind(imei).all();
-        return json({ success: true, ts: Date.now(), device_status: device.status, payment_code: device.payment_code, schedule: schedules.results || [] });
+           (SELECT grace_period_days FROM payment_plans p WHERE p.id = s.plan_id AND p.org_id = s.org_id) AS grace_days
+           FROM schedules s WHERE s.device_imei = ? AND s.org_id = ? ORDER BY s.installment_number`
+        ).bind(imei, device.org_id).all();
+        const scheduleRows = schedules.results || [];
+        const outstandingBalance = scheduleRows.reduce((sum, row) =>
+          sum + Math.max(0, Number(row.amount_due_ugx || 0) - Number(row.amount_paid_ugx || 0)), 0);
+        const nextDue = scheduleRows.find(row =>
+          ['pending', 'overdue'].includes(String(row.status || '').toLowerCase()) &&
+          Number(row.amount_due_ugx || 0) > Number(row.amount_paid_ugx || 0)
+        ) || null;
+        const hasOverdue = scheduleRows.some(row => String(row.status || '').toLowerCase() === 'overdue');
+        const history = await env.DB.prepare(
+          `SELECT amount_ugx, reference, paid_at FROM transactions
+           WHERE device_imei = ? AND org_id = ? AND status = 'completed'
+           ORDER BY paid_at DESC LIMIT 10`
+        ).bind(imei, device.org_id).all();
+        let allowedApps = [];
+        let securityConfig = {};
+        try {
+          const parsed = JSON.parse(device.allowed_apps || '[]');
+          if (Array.isArray(parsed)) allowedApps = parsed;
+        } catch (_) {}
+        try {
+          const parsed = JSON.parse(device.security_config || '{}');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) securityConfig = parsed;
+        } catch (_) {}
+        return json({
+          success: true,
+          ts: Date.now(),
+          device_status: device.status,
+          unlock_authorized: device.status === 'active' && !hasOverdue,
+          payment_code: device.payment_code,
+          schedule: scheduleRows,
+          outstanding_balance_ugx: outstandingBalance,
+          next_due_date: nextDue?.due_date || '',
+          next_due_amount_ugx: nextDue
+            ? Math.max(0, Number(nextDue.amount_due_ugx || 0) - Number(nextDue.amount_paid_ugx || 0))
+            : 0,
+          allowed_apps: allowedApps,
+          security_config: securityConfig,
+          payment_history: history.results || [],
+          update: {},
+        });
       }
 
-      if (path === '/dpc/ack' && request.method === 'POST') {
+      if ((path === '/dpc/ack' || path === '/api/device/ack') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
+        const requestedImei = String(body.imei || '').trim();
         const commandId = Number(body.command_id);
-        const device = await authenticateDpc(request, env, imei);
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
         if (!Number.isInteger(commandId) || commandId < 1) return json({ error: 'command_id required' }, 400);
         const result = await env.DB.prepare(
-          `UPDATE commands SET status = 'acknowledged', acknowledged_at = CURRENT_TIMESTAMP WHERE id = ? AND device_imei = ?`
-        ).bind(commandId, imei).run();
+          `UPDATE commands SET status = 'acknowledged', acknowledged_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND device_imei = ? AND org_id = ?`
+        ).bind(commandId, device.imei, device.org_id).run();
         if (!result.meta?.changes) return json({ error: 'Command not found for this device' }, 404);
-        await logAudit(env, 'command', commandId, 'acknowledged', { via: 'authenticated_dpc', imei });
+        await logAudit(env, 'command', commandId, 'acknowledged', { via: 'authenticated_dpc', imei: device.imei });
         return json({ success: true, command_id: commandId });
       }
 
-      if (path === '/dpc/payment-session' && request.method === 'POST') {
+      if ((path === '/dpc/payment-session' || path === '/api/device/payment-session') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
-        const device = await authenticateDpc(request, env, imei);
+        const requestedImei = String(body.imei || '').trim();
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
         const sessionToken = makeSecret();
         const sessionHash = await sha256Hex(sessionToken);
         await env.DB.prepare(
           `INSERT INTO dpc_sessions (token_hash, device_imei, expires_at) VALUES (?, ?, datetime('now', '+30 minutes'))`
-        ).bind(sessionHash, imei).run();
+        ).bind(sessionHash, device.imei).run();
         const paymentUrl = `${url.origin}/pay?session=${sessionToken}`;
-        return json({ success: true, payment_url: paymentUrl, expires_in: 1800 });
+        return json({ success: true, session_token: sessionToken, payment_url: paymentUrl, expires_in: 1800 });
       }
 
       // ── Customer payment page ────────────────────
@@ -1414,7 +1472,7 @@ let pollCount = 0;
 let pollInterval;
 
 // Link the return buttons to the correct IMEI
-document.getElementById('return-btn-success').href = '/pay?session=' + encodeURIComponent(SESSION_TOKEN);
+document.getElementById('return-btn-success').href = 'signaldpc://payment-return?status=completed';
 document.getElementById('return-btn-error').href = '/pay?session=' + encodeURIComponent(SESSION_TOKEN);
 
 function switchState(stateId) {
