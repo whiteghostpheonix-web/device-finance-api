@@ -83,11 +83,17 @@ test('sandbox refuses a live credential before making a network request', async 
   }
 });
 
-test('webhook verification accepts the documented raw-body SHA-256 signature and rejects tampering', async () => {
+test('webhook verification supports the official raw-body and timestamped signature formats', async () => {
   const secret = 'unit-test-webhook-secret';
-  const rawBody = JSON.stringify({ event: 'payment.succeeded', reference: 'TEST-REFERENCE-001' });
-  const signature = 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex');
-  assert.equal(await verifyRohoWebhook({ ROHOPAY_WEBHOOK_SECRET: secret }, rawBody, signature), true);
-  assert.equal(await verifyRohoWebhook({ ROHOPAY_WEBHOOK_SECRET: secret }, rawBody + ' ', signature), false);
-  assert.equal(await verifyRohoWebhook({ ROHOPAY_WEBHOOK_SECRET: secret }, rawBody, 'sha256=invalid'), false);
+  const rawBody = JSON.stringify({ event: 'payment.successful', internal_reference: 'TEST-REFERENCE-001' });
+  const digest = createHmac('sha256', secret).update(rawBody).digest();
+  const hex = digest.toString('hex');
+  const base64 = digest.toString('base64');
+  const env = { ROHOPAY_WEBHOOK_SECRET: secret };
+  assert.equal(await verifyRohoWebhook(env, rawBody, 'sha256=' + hex), true);
+  assert.equal(await verifyRohoWebhook(env, rawBody, hex), true);
+  assert.equal(await verifyRohoWebhook(env, rawBody, 't=' + Math.floor(Date.now() / 1000) + ',v=' + base64), true);
+  assert.equal(await verifyRohoWebhook(env, rawBody, 't=' + (Math.floor(Date.now() / 1000) - 600) + ',v=' + hex), false);
+  assert.equal(await verifyRohoWebhook(env, rawBody + ' ', 'sha256=' + hex), false);
+  assert.equal(await verifyRohoWebhook(env, rawBody, 'sha256=invalid'), false);
 });
