@@ -213,7 +213,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
   if(register&&method==='POST'){
    const id=decodeURIComponent(register[1]),b=await body(request);
    const a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND (?=1 OR org_id=?)').bind(id,orgFilter?1:0,admin.org_id).first();if(!a)return reply({error:'Application not found'},404,origin);if(a.status!=='approved')bad('Only approved applications can be registered',409);
-   const d=JSON.parse(a.device_json),c=JSON.parse(a.customer_json),gs=JSON.parse(a.guarantors_json),imei=cleanText(b.imei||d.imei,20);if(!/^\d{10,17}$/.test(imei))bad('Enter a valid device IMEI');
+   const d=JSON.parse(a.device_json),c=JSON.parse(a.customer_json),gs=JSON.parse(a.guarantors_json),imei=cleanText(b.imei||d.imei,20);if(!validImei(imei))bad('Enter a valid 15-digit IMEI with a correct check digit');
    const p=await env.DB.prepare('SELECT * FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,a.org_id).first();if(!p)bad('Selected plan no longer exists');
    const exists=await env.DB.prepare('SELECT imei FROM devices WHERE imei=?').bind(imei).first();if(exists)bad('This IMEI is already registered',409);
    const installments=await env.DB.prepare('SELECT installment_number,offset_days,amount_ugx FROM plan_installments WHERE plan_id=? AND org_id=? ORDER BY installment_number').bind(a.plan_id,a.org_id).all();

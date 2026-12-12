@@ -41,9 +41,19 @@ async function authenticateDpc(request, env, imei) {
   if (!token || !imei) return null;
   const hash = await sha256Hex(token);
   return await env.DB.prepare(
-    `SELECT imei, status, payment_code, org_id FROM devices
+    `SELECT imei, status, payment_code, org_id, allowed_apps, security_config FROM devices
      WHERE imei = ? AND dpc_token_hash = ? AND enrollment_status = 'enrolled'`
   ).bind(imei, hash).first();
+}
+
+async function authenticateDpcByToken(request, env) {
+  const token = bearerToken(request);
+  if (!token) return null;
+  const hash = await sha256Hex(token);
+  return await env.DB.prepare(
+    `SELECT imei, status, payment_code, org_id, allowed_apps, security_config FROM devices
+     WHERE dpc_token_hash = ? AND enrollment_status = 'enrolled' LIMIT 1`
+  ).bind(hash).first();
 }
 
 async function getPaymentSession(env, token) {
@@ -480,6 +490,20 @@ export default {
 
       // Admin-managed approved app whitelist for Device Owner lock-task mode.
       const whitelistMatch = path.match(/^\/api\/devices\/(.+)\/whitelist$/);
+      if (whitelistMatch && request.method === 'GET') {
+        const imei = decodeURIComponent(whitelistMatch[1]);
+        const orgId = requestAdmin?.org_id || 'org-signal-electronics';
+        const device = await env.DB.prepare(
+          'SELECT allowed_apps FROM devices WHERE imei = ? AND org_id = ?'
+        ).bind(imei, orgId).first();
+        if (!device) return json({ error: 'Device not found' }, 404);
+        let packages = [];
+        try {
+          const parsed = JSON.parse(device.allowed_apps || '[]');
+          if (Array.isArray(parsed)) packages = parsed.filter(x => typeof x === 'string');
+        } catch (_) {}
+        return json({ success: true, packages });
+      }
       if (whitelistMatch && request.method === 'PUT') {
         const imei = decodeURIComponent(whitelistMatch[1]);
         const body = await request.json().catch(() => ({}));
@@ -657,51 +681,99 @@ export default {
         return json({ success: true, imei });
       }
 
-      if (path === '/dpc/heartbeat' && request.method === 'POST') {
+      if ((path === '/dpc/heartbeat' || path === '/api/device/heartbeat') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
-        const device = await authenticateDpc(request, env, imei);
+        const requestedImei = String(body.imei || '').trim();
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
+        const imei = device.imei;
         await env.DB.prepare(
           `UPDATE devices SET last_seen_at = CURRENT_TIMESTAMP, manufacturer = COALESCE(?, manufacturer),
-           model = COALESCE(?, model), android_sdk = COALESCE(?, android_sdk), dpc_version = COALESCE(?, dpc_version) WHERE imei = ?`
+           model = COALESCE(?, model), android_sdk = COALESCE(?, android_sdk), dpc_version = COALESCE(?, dpc_version)
+           WHERE imei = ? AND org_id = ?`
         ).bind(body.manufacturer || null, body.model || null, Number.isInteger(body.sdk) ? body.sdk : null,
-          body.dpc_version || null, imei).run();
+          body.dpc_version || null, imei, device.org_id).run();
         const schedules = await env.DB.prepare(
           `SELECT s.installment_number, s.due_date, s.amount_due_ugx, s.amount_paid_ugx, s.status,
-           (SELECT grace_period_days FROM payment_plans p WHERE p.id = s.plan_id) AS grace_days
-           FROM schedules s WHERE s.device_imei = ? ORDER BY s.installment_number`
-        ).bind(imei).all();
-        return json({ success: true, ts: Date.now(), device_status: device.status, payment_code: device.payment_code, schedule: schedules.results || [] });
+           (SELECT grace_period_days FROM payment_plans p WHERE p.id = s.plan_id AND p.org_id = s.org_id) AS grace_days
+           FROM schedules s WHERE s.device_imei = ? AND s.org_id = ? ORDER BY s.installment_number`
+        ).bind(imei, device.org_id).all();
+        const scheduleRows = schedules.results || [];
+        const outstandingBalance = scheduleRows.reduce((sum, row) =>
+          sum + Math.max(0, Number(row.amount_due_ugx || 0) - Number(row.amount_paid_ugx || 0)), 0);
+        const nextDue = scheduleRows.find(row =>
+          ['pending', 'overdue'].includes(String(row.status || '').toLowerCase()) &&
+          Number(row.amount_due_ugx || 0) > Number(row.amount_paid_ugx || 0)
+        ) || null;
+        const hasOverdue = scheduleRows.some(row => String(row.status || '').toLowerCase() === 'overdue');
+        const history = await env.DB.prepare(
+          `SELECT amount_ugx, reference, paid_at FROM transactions
+           WHERE device_imei = ? AND org_id = ? AND status = 'completed'
+           ORDER BY paid_at DESC LIMIT 10`
+        ).bind(imei, device.org_id).all();
+        let allowedApps = [];
+        let securityConfig = {};
+        try {
+          const parsed = JSON.parse(device.allowed_apps || '[]');
+          if (Array.isArray(parsed)) allowedApps = parsed;
+        } catch (_) {}
+        try {
+          const parsed = JSON.parse(device.security_config || '{}');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) securityConfig = parsed;
+        } catch (_) {}
+        return json({
+          success: true,
+          ts: Date.now(),
+          device_status: device.status,
+          unlock_authorized: device.status === 'active' && !hasOverdue,
+          payment_code: device.payment_code,
+          schedule: scheduleRows,
+          outstanding_balance_ugx: outstandingBalance,
+          next_due_date: nextDue?.due_date || '',
+          next_due_amount_ugx: nextDue
+            ? Math.max(0, Number(nextDue.amount_due_ugx || 0) - Number(nextDue.amount_paid_ugx || 0))
+            : 0,
+          allowed_apps: allowedApps,
+          security_config: securityConfig,
+          payment_history: history.results || [],
+          update: {},
+        });
       }
 
-      if (path === '/dpc/ack' && request.method === 'POST') {
+      if ((path === '/dpc/ack' || path === '/api/device/ack') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
+        const requestedImei = String(body.imei || '').trim();
         const commandId = Number(body.command_id);
-        const device = await authenticateDpc(request, env, imei);
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
         if (!Number.isInteger(commandId) || commandId < 1) return json({ error: 'command_id required' }, 400);
         const result = await env.DB.prepare(
-          `UPDATE commands SET status = 'acknowledged', acknowledged_at = CURRENT_TIMESTAMP WHERE id = ? AND device_imei = ?`
-        ).bind(commandId, imei).run();
+          `UPDATE commands SET status = 'acknowledged', acknowledged_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND device_imei = ? AND org_id = ?`
+        ).bind(commandId, device.imei, device.org_id).run();
         if (!result.meta?.changes) return json({ error: 'Command not found for this device' }, 404);
-        await logAudit(env, 'command', commandId, 'acknowledged', { via: 'authenticated_dpc', imei });
+        await logAudit(env, 'command', commandId, 'acknowledged', { via: 'authenticated_dpc', imei: device.imei });
         return json({ success: true, command_id: commandId });
       }
 
-      if (path === '/dpc/payment-session' && request.method === 'POST') {
+      if ((path === '/dpc/payment-session' || path === '/api/device/payment-session') && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const imei = String(body.imei || '').trim();
-        const device = await authenticateDpc(request, env, imei);
+        const requestedImei = String(body.imei || '').trim();
+        const device = requestedImei
+          ? await authenticateDpc(request, env, requestedImei)
+          : await authenticateDpcByToken(request, env);
         if (!device) return json({ error: 'Device authentication failed' }, 401);
         const sessionToken = makeSecret();
         const sessionHash = await sha256Hex(sessionToken);
         await env.DB.prepare(
           `INSERT INTO dpc_sessions (token_hash, device_imei, expires_at) VALUES (?, ?, datetime('now', '+30 minutes'))`
-        ).bind(sessionHash, imei).run();
+        ).bind(sessionHash, device.imei).run();
         const paymentUrl = `${url.origin}/pay?session=${sessionToken}`;
-        return json({ success: true, payment_url: paymentUrl, expires_in: 1800 });
+        return json({ success: true, session_token: sessionToken, payment_url: paymentUrl, expires_in: 1800 });
       }
 
       // ── Customer payment page ────────────────────
@@ -1160,13 +1232,16 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         // The callback URL is unique to the local payment attempt; the signed body
         // supplies the provider transaction and event identifiers.
         const eventData = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-        const eventId = request.headers.get('x-rohopay-event-id') || payload.id || '';
         const eventName = String(request.headers.get('x-rohopay-event') || payload.type || payload.event || '').toLowerCase();
+        const paymentStatus = String(eventData.status || '').toLowerCase();
         const merchantRef = url.searchParams.get('ref');
-        const signedReference = String(eventData.reference || eventData.internal_reference || payload.reference || '').trim();
+        const signedReference = String(eventData.internal_reference || eventData.reference || payload.reference || '').trim();
         if (!merchantRef) return json({ error: 'Missing local payment reference on callback URL' }, 400);
         if (!signedReference) return json({ error: 'Missing signed provider payment reference' }, 400);
-        if (!eventId) return json({ error: 'Missing RohoPay event ID' }, 400);
+        // Event.id is optional in the SDK contract; derive a stable event key when absent.
+        const eventId = request.headers.get('x-rohopay-event-id') || payload.id || payload.event_id ||
+          [eventData.id || eventData.transaction_id || merchantRef, eventName || 'rohopay',
+            paymentStatus || 'unknown', payload.created_at || payload.timestamp || ''].join(':');
 
         const priorEvent = await env.DB.prepare(
           `SELECT id FROM webhook_events WHERE provider = 'rohopay' AND event_id = ? LIMIT 1`
@@ -1198,7 +1273,6 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
           return json({ error: 'Provider reference mismatch' }, 409);
         }
 
-        const paymentStatus = String(eventData.status || '').toLowerCase();
         const rawTransactionType = String(eventData.type || eventData.transaction_type || eventData.tx_type || '').toLowerCase();
         // RohoPay collection callbacks may identify the operation as either "collect" or "collection".
         const transactionType = rawTransactionType === 'collect' ? 'collection' : rawTransactionType;
@@ -1216,8 +1290,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         if (transactionType && transactionType !== 'collection') {
           return json({ error: 'Unsupported RohoPay transaction type' }, 400);
         }
-        const isSuccess = (eventName.endsWith('.succeeded') || eventName.endsWith('.successful') || eventName === 'payment.success')
-          && ['success', 'successful', 'succeeded', 'completed'].includes(paymentStatus);
+        const isSuccess = ['success', 'successful', 'succeeded', 'completed'].includes(paymentStatus);
         const isFailure = (eventName.endsWith('.failed') || eventName.endsWith('.expired') || eventName.endsWith('.cancelled'))
           || ['failed', 'failure', 'cancelled', 'canceled', 'expired'].includes(paymentStatus);
 
@@ -1414,7 +1487,7 @@ let pollCount = 0;
 let pollInterval;
 
 // Link the return buttons to the correct IMEI
-document.getElementById('return-btn-success').href = '/pay?session=' + encodeURIComponent(SESSION_TOKEN);
+document.getElementById('return-btn-success').href = 'signaldpc://payment-return?status=completed';
 document.getElementById('return-btn-error').href = '/pay?session=' + encodeURIComponent(SESSION_TOKEN);
 
 function switchState(stateId) {
@@ -1506,7 +1579,7 @@ if (REF) {
         const imei = decodeURIComponent(path.split('/')[3]);
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
-        const apkKey = 'signal-dpc-v0.2.6.apk';
+        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.5.apk').trim();
         const apkUrl = 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + apkKey;
         const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'DPC APK is not published yet. No enrollment credentials were changed.' }, 404);
