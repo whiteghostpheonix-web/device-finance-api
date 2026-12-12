@@ -15,7 +15,7 @@ const input = {
 function mockProviderResponse() {
   return new Response(JSON.stringify({
     success: true,
-    data: { reference: 'TEST-REFERENCE-001', transaction_id: 'TEST-TRANSACTION-001', status: 'pending' },
+    data: { internal_reference: 'TEST-REFERENCE-001', id: 'TEST-TRANSACTION-001', status: 'pending' },
   }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
