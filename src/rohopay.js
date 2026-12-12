@@ -71,23 +71,53 @@ export async function collectPayment(env, { phone, amount, currency = "UGX", des
   };
 }
 
-export async function verifyRohoWebhook(env, rawBody, signature) {
-  if (!signature) return false;
-  const secret = env.ROHOPAY_WEBHOOK_SECRET;
-  if (!secret) return false;
-
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signatureBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody));
-  
-  const hashArray = Array.from(new Uint8Array(signatureBuffer));
-  const expectedHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-  const expectedSignature = "sha256=" + expectedHex;
-
-  if (signature.length !== expectedSignature.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < signature.length; i++) {
-    mismatch |= signature.charCodeAt(i) ^ expectedSignature.charCodeAt(i);
+function decodeRohoSignature(value) {
+  const trimmed = String(value || '').trim();
+  if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
+    const bytes = new Uint8Array(trimmed.length / 2);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+    return bytes;
   }
-  return mismatch === 0;
+  const binary = atob(trimmed);
+  return Uint8Array.from(binary, character => character.charCodeAt(0));
+}
+
+export async function verifyRohoWebhook(env, rawBody, signature) {
+  const secret = env.ROHOPAY_WEBHOOK_SECRET;
+  const header = String(signature || '').trim();
+  if (!secret || !header) return false;
+
+  try {
+    let signatureValue = header;
+    let timestamp;
+    // Official SDK formats: t=<unix>,v=<hex|base64>; sha256=<hex>; or raw hex/base64.
+    if (header.includes('t=') && header.includes('v=')) {
+      for (const part of header.split(',')) {
+        const [key, ...rest] = part.trim().split('=');
+        const value = rest.join('=');
+        if (key === 't') timestamp = Number.parseInt(value, 10);
+        if (key === 'v') signatureValue = value;
+      }
+      if (!signatureValue || signatureValue === header) return false;
+      if (Number.isFinite(timestamp)) {
+        const now = Math.floor(Date.now() / 1000);
+        if (now - timestamp > 300 || timestamp > now + 300) return false;
+      }
+    } else if (header.startsWith('sha256=')) {
+      signatureValue = header.slice('sha256='.length);
+    }
+
+    const supplied = decodeRohoSignature(signatureValue);
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    );
+    const expected = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody)));
+    if (supplied.length !== expected.length) return false;
+    let mismatch = 0;
+    for (let i = 0; i < supplied.length; i++) mismatch |= supplied[i] ^ expected[i];
+    return mismatch === 0;
+  } catch (_) {
+    return false;
+  }
 }
