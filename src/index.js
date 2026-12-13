@@ -31,6 +31,13 @@ function json(data, status = 200) {
   return Response.json(data, { status, headers: corsHeaders });
 }
 
+async function sendDeviceNotification(env,imei,title,message,data={}) {
+  try {
+    const row=await env.DB.prepare('SELECT fcm_token FROM devices WHERE imei=?').bind(imei).first();
+    if(row?.fcm_token)await sendFcm(env,row.fcm_token,{type:'customer_notification',title,body:message,device_imei:imei,...data},undefined,{title,body:message});
+  } catch(error) { console.error('Customer device notification failed',{imei,title,message:error?.message}); }
+}
+
 async function ensureNotificationTokenColumns(env) {
   for (const table of ['admins','resellers']) {
     const cols=await env.DB.prepare('PRAGMA table_info('+table+')').all();
@@ -286,6 +293,7 @@ async function detectOverdue(env) {
         console.error('Retailer overdue event could not be recorded', { imei, message: workflowEventError?.message });
       }
     }
+    await sendDeviceNotification(env,imei,'Device locked for overdue instalments','Your device is locked because instalments are overdue. Contact your retailer or admin to agree the next payment step.',{status:'overdue_locked'});
     const cmd = await queueCommand(env, imei, 'LOCK', 'overdue');
     if (cmd.deduplicated) results.commands_deduplicated++; else results.commands_queued++;
   }
@@ -564,7 +572,7 @@ export default {
           if(link){await ensureRetailerApplicationEvents(env);await env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),link.application_id,'schedule_updated','admin',requestAdmin.email,'repayment_schedule_updated',JSON.stringify({request_id:id,outstanding_balance_ugx:outstanding,new_schedule:newSchedule}),row.org_id).run();await notifyRetailer(env,link.retailer_email,row.org_id,'schedule_updated','The admin approved the revised repayment schedule. The remaining balance has been redistributed; all prior payments are preserved.');}
           await notifyAdmins(env,row.org_id,'schedule_updated','Repayment schedule updated for device '+row.device_imei+'.');
           const d=await env.DB.prepare('SELECT fcm_token FROM devices WHERE imei=? AND org_id=?').bind(row.device_imei,row.org_id).first();
-          if(d?.fcm_token)await sendFcm(env,d.fcm_token,{type:'schedule_updated',title:'Repayment schedule updated',body:'Your remaining balance and future due dates have been updated.',device_imei:row.device_imei});
+          if(d?.fcm_token)await sendFcm(env,d.fcm_token,{type:'schedule_updated',title:'Repayment schedule updated',body:'Your remaining balance and future due dates have been updated.',device_imei:row.device_imei},undefined,{title:'Repayment schedule updated',body:'Your remaining balance and future due dates have been updated.'});
         }catch(notificationError){console.error('Schedule update notification failed',{id,message:notificationError?.message});}
         return json({ok:true,status:'approved',outstanding_balance_ugx:outstanding,new_schedule:newSchedule});
       }
@@ -1542,6 +1550,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
           } catch (workflowEventError) {
             console.error('Retailer failure event could not be recorded after payment failure', { transaction_id: txn.id, message: workflowEventError?.message });
           }
+          await sendDeviceNotification(env,txn.device_imei,'Payment not completed','Your recent payment attempt was not completed. Check your payment status before retrying.',{reference:merchantRef});
           return json({ received: true, status: 'failed' });
         }
         if (!isSuccess) {
@@ -1637,6 +1646,8 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         } catch (workflowEventError) {
           console.error('Retailer payment event could not be recorded after confirmed payment', { transaction_id: txn.id, message: workflowEventError?.message });
         }
+
+        await sendDeviceNotification(env,txn.device_imei,'Payment confirmed','Your payment of UGX '+amount.toLocaleString('en-US')+' has been confirmed.',{reference:merchantRef,amount_ugx:amount});
 
         const overdueLeft = await env.DB.prepare(
           `SELECT COUNT(*) AS cnt FROM schedules WHERE device_imei = ? AND org_id = ? AND status = 'overdue'`
