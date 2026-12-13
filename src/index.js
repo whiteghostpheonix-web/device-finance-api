@@ -625,7 +625,7 @@ export default {
 
       if (path === '/api/resellers' && request.method === 'GET') {
         const orgId = requestAdmin?.org_id || null;
-        const rows = await env.DB.prepare(`SELECT email, name, phone, region, address, nin,
+        const rows = await env.DB.prepare(`SELECT email, name, phone, region, address, nin, nin_verified,
           occupation, photo_url, id_front_url, id_back_url, created_at, updated_at
           FROM resellers WHERE (? IS NULL OR org_id = ?) ORDER BY created_at DESC`).bind(orgId, orgId).all();
         return json(await Promise.all((rows.results || []).map(row => hydrateResellerPhoto(env, row))));
