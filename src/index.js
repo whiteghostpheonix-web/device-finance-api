@@ -13,6 +13,20 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, CF-Access-Client-Id, CF-Access-Client-Secret',
 };
 
+async function hydrateResellerPhoto(env, row) {
+  if (!row?.photo_url || !env.MEDIA_BUCKET) return row;
+  let key = String(row.photo_url);
+  const prefix = 'https://device-finance-api.whiteghostpheonix.workers.dev/media/';
+  if (key.startsWith(prefix)) key = key.slice(prefix.length);
+  if (/^https?:\/\//i.test(key)) return row;
+  const object = await env.MEDIA_BUCKET.get(key);
+  if (!object) return { ...row, photo_url: null };
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return { ...row, photo_url: `data:${object.httpMetadata?.contentType || 'image/jpeg'};base64,${btoa(binary)}` };
+}
+
 function json(data, status = 200) {
   return Response.json(data, { status, headers: corsHeaders });
 }
@@ -614,7 +628,7 @@ export default {
         const rows = await env.DB.prepare(`SELECT email, name, phone, region, address, nin,
           occupation, photo_url, id_front_url, id_back_url, created_at, updated_at
           FROM resellers WHERE (? IS NULL OR org_id = ?) ORDER BY created_at DESC`).bind(orgId, orgId).all();
-        return json(rows.results || []);
+        return json(await Promise.all((rows.results || []).map(row => hydrateResellerPhoto(env, row))));
       }
 
       if (path === '/health') return json({ status: 'ok', market: 'Uganda', time: new Date().toISOString() });
