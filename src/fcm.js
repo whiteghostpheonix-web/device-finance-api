@@ -81,7 +81,7 @@ async function getCachedAccessToken(serviceAccount) {
   return cachedToken;
 }
 
-export async function sendFcm(env, fcmToken, dataPayload, projectId) {
+export async function sendFcm(env, fcmToken, dataPayload, projectId, notification = null) {
   if (!fcmToken) throw new Error('missing_fcm_token');
   const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
   const pid = projectId || sa.project_id;
@@ -93,6 +93,7 @@ export async function sendFcm(env, fcmToken, dataPayload, projectId) {
       data: Object.fromEntries(
         Object.entries(dataPayload).map(([k, v]) => [k, String(v)])
       ),
+      ...(notification ? { notification: { title: String(notification.title || ''), body: String(notification.body || '') } } : {}),
       android: {
         priority: 'high',
         ttl: '3600s',
