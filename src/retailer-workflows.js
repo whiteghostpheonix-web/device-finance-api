@@ -383,6 +383,14 @@ export async function handleRetailerWorkflowRoute(request,env) {
    return reply({ok:true,status:'approved',workflow_status:deposit.status==='paid'?'ready_to_provision':deposit.required?'deposit_pending':'ready_to_provision',
     device_imei:registration.device_imei,payment_code:registration.payment_code,deposit},200,origin);
   }
+  const depositRetry=path.match(/^\/api\/admin\/retailer\/applications\/([^/]+)\/deposit$/);
+  if(depositRetry&&method==='POST'){
+   const id=decodeURIComponent(depositRetry[1]),a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND (?=1 OR org_id=?)').bind(id,orgFilter?1:0,admin.org_id).first();
+   if(!a)return reply({error:'Application not found'},404,origin);
+   if(a.status!=='registered')bad('Device preparation must complete before requesting the deposit',409);
+   const deposit=await requestApplicationDeposit(env,a,url.origin);
+   return reply({ok:true,deposit},200,origin);
+  }
   const register=path.match(/^\/api\/admin\/retailer\/applications\/([^/]+)\/register$/);
   if(register&&method==='POST'){
    const id=decodeURIComponent(register[1]),b=await body(request);
