@@ -462,11 +462,15 @@ export default {
       if (path === '/api/device/schedule-history' && request.method === 'GET') {
         const device=await authenticateDpcByToken(request,env);
         if(!device)return json({error:'Device authentication failed'},401);
-        const [schedules,requests]=await Promise.all([
-          env.DB.prepare('SELECT * FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number').bind(device.imei,device.org_id).all(),
-          (async()=>{await ensureRepaymentChangeRequestsTable(env);return env.DB.prepare('SELECT * FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 50').bind(device.imei,device.org_id).all();})()
+        const [schedules,requests,plan]=await Promise.all([
+          env.DB.prepare('SELECT * FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number,id').bind(device.imei,device.org_id).all(),
+          (async()=>{await ensureRepaymentChangeRequestsTable(env);return env.DB.prepare('SELECT * FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 50').bind(device.imei,device.org_id).all();})(),
+          env.DB.prepare('SELECT p.plan_name,p.frequency,p.installment_count,p.total_amount_ugx,p.deposit_amount,p.has_deposit FROM payment_plans p JOIN devices d ON d.plan_id=p.id WHERE d.imei=? AND d.org_id=?').bind(device.imei,device.org_id).first()
         ]);
-        return json({schedules:schedules.results||[],repayment_change_requests:requests.results||[]});
+        const scheduleRows=schedules.results||[];
+        const balanceUgx=scheduleRows.filter(row=>['pending','overdue'].includes(row.status)).reduce((sum,row)=>sum+Math.max(0,Math.round(Number(row.amount_due_ugx||0)-Number(row.amount_paid_ugx||0))),0);
+        const paidUgx=scheduleRows.reduce((sum,row)=>sum+Math.max(0,Math.round(Number(row.amount_paid_ugx||0))),0);
+        return json({schedules:scheduleRows,repayment_change_requests:requests.results||[],plan:plan||null,summary:{balance_ugx:balanceUgx,paid_ugx:paidUgx,total_amount_ugx:Number(plan?.total_amount_ugx||0)}});
       }
       if (path === '/api/device/repayment-change-requests' && request.method === 'GET') {
         await ensureRepaymentChangeRequestsTable(env);
