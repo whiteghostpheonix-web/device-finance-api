@@ -152,6 +152,7 @@ async function requestApplicationDeposit(env,application,origin) {
  if(!plan)bad('Selected payment plan no longer exists',409);
  const amount=Math.round(Number(plan.has_deposit)===1?Number(plan.deposit_amount||0):0);
  if(amount<=0)return {required:false,status:'not_required'};
+ if(amount<500)bad('The initial deposit must be at least UGX 500 to use the existing ROHOPay collection flow',409);
  const imei=cleanText(device.imei,20);
  const schedule=await env.DB.prepare('SELECT id,amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(imei,application.org_id).first();
  if(!schedule)bad('The approved deposit schedule is missing; no payment was requested',409);
