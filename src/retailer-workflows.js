@@ -279,6 +279,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
    if(path==='/api/retailer/applications'&&method==='POST'){
     const b=await body(request),c=b.customer||{},g=Array.isArray(b.guarantors)?b.guarantors:[],d=b.device||{},deviceId=Number(b.catalog_device_id||d.catalog_device_id),planId=Number(b.plan_id);
     if(!cleanText(c.full_name)||!cleanText(c.nin))bad('Customer full name and NIN are required');
+    if(!c.id_front_base64||!c.id_back_base64)bad('Capture or upload both the front and back of the customer national ID');
     const normalizedCustomerPhone=normalizeUgandaMobile(c.phone);if(!normalizedCustomerPhone)bad('A valid Uganda mobile number is required for customer repayments and phone notifications');c.phone=normalizedCustomerPhone;
     if(!/^(CM|CF)[A-Z0-9]{12}$/.test(cleanText(c.nin,30).toUpperCase()))bad('Enter a valid Uganda NIN (CM/CF plus 12 characters)');
     if(g.length>2||g.some(x=>(cleanText(x.full_name)||cleanText(x.phone)||cleanText(x.relationship))&&(!cleanText(x.full_name)||!cleanText(x.phone)||!cleanText(x.relationship))))bad('Complete name, phone and relationship for each guarantor you enter');
