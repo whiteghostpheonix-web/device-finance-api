@@ -119,7 +119,7 @@ async function saveMedia(env, appId, data, key) {
   await env.MEDIA_BUCKET.put(path,bytes,{httpMetadata:{contentType:m[1]}}); return path;
 }
 function cleanText(v,max=250){return String(v||'').trim().slice(0,max);}
-function applicationWorkflowStatus(a){if(a.status!=='registered')return a.status;const required=Number(a.has_deposit)===1&&Number(a.deposit_amount||0)>0;const paid=Number(a.first_paid_ugx||0);if(required&&paid<Number(a.deposit_amount))return 'deposit_pending';if(a.enrollment_status==='enrolled')return 'provisioned';if(required)return 'deposit_paid';return 'registered';}
+function applicationWorkflowStatus(a){if(a.status!=='registered')return a.status;const required=Number(a.has_deposit)===1&&Number(a.deposit_amount||0)>0;const paid=Number(a.first_paid_ugx||0);if(required&&paid<Number(a.deposit_amount))return 'deposit_pending';if(a.enrollment_status==='enrolled')return 'provisioned';if(a.enrollment_expires_at&&Date.parse(a.enrollment_expires_at)>Date.now())return 'provisioning';return 'ready_to_provision';}
 function validImei(v){const s=cleanText(v,20);if(!/^\d{15}$/.test(s))return false;let sum=0;for(let i=0;i<s.length;i++){let n=Number(s[s.length-1-i]);if(i%2){n*=2;if(n>9)n-=9;}sum+=n;}return sum%10===0;}
 function generatePaymentCode(){const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let code='SG';for(let i=0;i<4;i++)code+=alphabet[Math.floor(Math.random()*alphabet.length)];return code;}
 
@@ -202,6 +202,27 @@ export async function handleRetailerWorkflowRoute(request,env) {
   }
   if(retailerPath){
    const retailer=await retailerSession(request,env); if(!retailer)return reply({error:'Unauthorized'},401,origin); const email=emailOf(retailer.email),orgId=retailer.org_id||'org-signal-electronics';
+   const provision=path.match(/^\/api\/retailer\/applications\/([^/]+)\/provision$/);
+   if(provision&&method==='POST'){
+    const id=decodeURIComponent(provision[1]),a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND retailer_email=? AND org_id=?').bind(id,email,orgId).first();
+    if(!a)return reply({error:'Application not found'},404,origin);
+    if(a.status!=='registered')bad('The application must be approved and prepared before provisioning',409);
+    const d=JSON.parse(a.device_json||'{}'),plan=await env.DB.prepare('SELECT has_deposit,deposit_amount FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,orgId).first();
+    if(!plan)bad('Selected payment plan no longer exists',409);
+    if(Number(plan.has_deposit)===1&&Number(plan.deposit_amount||0)>0){
+     const deposit=await env.DB.prepare('SELECT amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(d.imei,orgId).first();
+     if(!deposit||Number(deposit.amount_paid_ugx||0)<Number(deposit.amount_due_ugx||0))bad('The initial deposit must be confirmed by RohoPay before you can provision this device',409);
+    }
+    const device=await env.DB.prepare('SELECT imei,enrollment_status,payment_code FROM devices WHERE imei=? AND org_id=?').bind(d.imei,orgId).first();
+    if(!device)bad('Approved device record not found',404);
+    if(device.enrollment_status==='enrolled')return reply({ok:true,already_provisioned:true,device_imei:d.imei},200,origin);
+    const token=randomToken(),tokenHash=await sha(token),expires=new Date(Date.now()+24*60*60*1000).toISOString();
+    await env.DB.prepare("UPDATE devices SET enrollment_token_hash=?,enrollment_expires_at=?,enrollment_status='pending' WHERE imei=? AND org_id=? AND enrollment_status<>'enrolled'").bind(tokenHash,expires,d.imei,orgId).run();
+    await recordApplicationEvent(env,id,orgId,'provisioning','retailer',email,'retailer_started_provisioning',{device_imei:d.imei});
+    await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),email,'provisioning_started','You started DPC provisioning for device '+d.imei+'. Complete enrollment within 24 hours.',orgId).run();
+    return reply({ok:true,device_imei:d.imei,payment_code:device.payment_code,enrollment_token:token,enrollment_expires_at:expires},200,origin);
+   }
+
    if(path==='/api/retailer/profile'&&method==='GET'){
     const row=await env.DB.prepare('SELECT email,name,phone,region,photo_url,nin,nin_verified,id_front_url,id_back_url,org_id FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
     if(!row)return reply({error:'Retailer profile not found'},404,origin);
@@ -230,6 +251,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
    if(path==='/api/retailer/applications'&&method==='POST'){
     const b=await body(request),c=b.customer||{},g=Array.isArray(b.guarantors)?b.guarantors:[],d=b.device||{},deviceId=Number(b.catalog_device_id||d.catalog_device_id),planId=Number(b.plan_id);
     if(!cleanText(c.full_name)||!cleanText(c.nin))bad('Customer full name and NIN are required');
+    const selectedPlanForDeposit=await env.DB.prepare('SELECT has_deposit,deposit_amount FROM payment_plans WHERE id=? AND org_id=?').bind(planId,orgId).first();if(Number(selectedPlanForDeposit?.has_deposit)===1&&Number(selectedPlanForDeposit?.deposit_amount||0)>0)normalizeUgandaMobile(c.phone);
     if(!/^(CM|CF)[A-Z0-9]{12}$/.test(cleanText(c.nin,30).toUpperCase()))bad('Enter a valid Uganda NIN (CM/CF plus 12 characters)');
     if(g.length>2||g.some(x=>(cleanText(x.full_name)||cleanText(x.phone))&&(!cleanText(x.full_name)||!cleanText(x.phone))))bad('Complete both name and phone for each guarantor you enter');
     const imei=cleanText(d.imei,20);
@@ -254,7 +276,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     return reply({ok:true,id,commission:{rate_percent:ratePercent,commission_amount_ugx:commission}},201,origin);
    }
    if(path==='/api/retailer/applications'&&method==='GET'){
-    const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,
+    const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,d.enrollment_expires_at,
       COALESCE((SELECT s.amount_paid_ugx FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1),0) AS first_paid_ugx,
       (SELECT s.due_date FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1) AS first_due_date
       FROM retailer_applications a LEFT JOIN payment_plans p ON p.id=a.plan_id AND p.org_id=a.org_id
@@ -263,7 +285,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     const history=await applicationHistoryMap(env,q.results||[],false,orgId);
     return reply((q.results||[]).map(a=>({id:a.id,status:applicationWorkflowStatus(a),history:history[a.id]||[],created_at:a.created_at,reviewed_at:a.reviewed_at,denial_reason:a.decision_reason,
       deposit_amount_ugx:Number(a.has_deposit)===1?Number(a.deposit_amount||0):0,deposit_paid_ugx:Number(a.first_paid_ugx||0),deposit_due_date:a.first_due_date||null,
-      customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),selling_price_ugx:a.selling_price_ugx,payment_code:a.payment_code||null},
+      customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),selling_price_ugx:a.selling_price_ugx,payment_code:a.payment_code||null,enrollment_expires_at:a.enrollment_expires_at||null},
       plan:{id:a.plan_id,plan_name:a.plan_name,has_deposit:Number(a.has_deposit)===1,deposit_amount_ugx:Number(a.deposit_amount||0),deposit_due_days:Number(a.deposit_due_days||0)},
       commission:{rate_percent:a.commission_rate_percent,commission_amount_ugx:a.estimated_commission_ugx}})),200,origin);
    }
@@ -323,15 +345,43 @@ export async function handleRetailerWorkflowRoute(request,env) {
      LEFT JOIN devices d ON d.imei=json_extract(a.device_json,'$.imei') AND d.org_id=a.org_id
      WHERE (?=1 OR a.org_id=?) ORDER BY a.created_at DESC LIMIT 200`).bind(orgFilter?1:0,admin.org_id).all();
    const history=await applicationHistoryMap(env,q.results||[],orgFilter,admin.org_id);
-   return reply({applications:(q.results||[]).map(a=>({...a,history:history[a.id]||[],workflow_status:applicationWorkflowStatus(a),deposit_amount_ugx:Number(a.has_deposit)===1?Number(a.deposit_amount||0):0,deposit_paid_ugx:Number(a.first_paid_ugx||0),deposit_due_date:a.first_due_date||null,customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),payment_code:a.payment_code||null}}))},200,origin);
+   return reply({applications:(q.results||[]).map(a=>({...a,history:history[a.id]||[],workflow_status:applicationWorkflowStatus(a),deposit_amount_ugx:Number(a.has_deposit)===1?Number(a.deposit_amount||0):0,deposit_paid_ugx:Number(a.first_paid_ugx||0),deposit_due_date:a.first_due_date||null,customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),payment_code:a.payment_code||null,enrollment_expires_at:a.enrollment_expires_at||null}}))},200,origin);
   }
   const decision=path.match(/^\/api\/admin\/retailer\/applications\/([^/]+)\/decision$/);
   if(decision&&method==='POST'){
-   const id=decodeURIComponent(decision[1]),b=await body(request),choice=String(b.decision||'').toLowerCase(),reason=cleanText(b.reason,1000);if(!['approve','reject'].includes(choice))bad('Decision must be approve or reject');if(choice==='reject'&&!reason)bad('A rejection reason is required');
-   const a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND (?=1 OR org_id=?)').bind(id,orgFilter?1:0,admin.org_id).first();if(!a)return reply({error:'Application not found'},404,origin);if(a.status!=='pending')return reply({error:'Application is no longer pending'},409,origin);
-   const status=choice==='approve'?'approved':'rejected';const changed=await env.DB.prepare("UPDATE retailer_applications SET status=?,decision_reason=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending' AND (?=1 OR org_id=?)").bind(status,reason||null,admin.email,id,orgFilter?1:0,admin.org_id).run();if(!changed.meta?.changes)bad('Application decision was already recorded',409);
-   await recordApplicationEvent(env,id,a.org_id,status,'admin',admin.email,'application_'+status,{reason:reason||null});
-   await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'application_'+status,`Your customer application ${id} was ${status}.${reason?' Reason: '+reason:''}`,a.org_id).run();return reply({ok:true,status},200,origin);
+   const id=decodeURIComponent(decision[1]),b=await body(request),choice=String(b.decision||'').toLowerCase(),reason=cleanText(b.reason,1000);
+   if(!['approve','reject'].includes(choice))bad('Decision must be approve or reject');
+   if(choice==='reject'&&!reason)bad('A rejection reason is required');
+   const a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND (?=1 OR org_id=?)').bind(id,orgFilter?1:0,admin.org_id).first();
+   if(!a)return reply({error:'Application not found'},404,origin);
+   if(a.status!=='pending'&&!(a.status==='approved'&&choice==='approve'))return reply({error:'Application is no longer awaiting this decision'},409,origin);
+   if(choice==='reject'){
+    const changed=await env.DB.prepare("UPDATE retailer_applications SET status='rejected',decision_reason=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending' AND (?=1 OR org_id=?)").bind(reason,admin.email,id,orgFilter?1:0,admin.org_id).run();
+    if(!changed.meta?.changes)bad('Application decision was already recorded',409);
+    await recordApplicationEvent(env,id,a.org_id,'rejected','admin',admin.email,'application_rejected',{reason});
+    await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'application_rejected','Your customer application '+id+' was rejected. Reason: '+reason,a.org_id).run();
+    return reply({ok:true,status:'rejected'},200,origin);
+   }
+   const plan=await env.DB.prepare('SELECT has_deposit,deposit_amount FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,a.org_id).first();
+   if(!plan)return reply({error:'Selected payment plan no longer exists'},409,origin);
+   if(Number(plan.has_deposit)===1&&Number(plan.deposit_amount||0)>0)normalizeUgandaMobile(JSON.parse(a.customer_json||'{}').phone);
+   if(a.status==='pending'){
+    const changed=await env.DB.prepare("UPDATE retailer_applications SET status='approved',decision_reason=NULL,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending' AND (?=1 OR org_id=?)").bind(admin.email,id,orgFilter?1:0,admin.org_id).run();
+    if(!changed.meta?.changes)bad('Application decision was already recorded',409);
+    await recordApplicationEvent(env,id,a.org_id,'approved','admin',admin.email,'application_approved',{});
+    await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'application_approved','Your customer application '+id+' has been approved. The initial deposit request will be sent to the customer phone if the selected plan requires one.',a.org_id).run();
+   }
+   const internalUrl=new URL('/api/admin/retailer/applications/'+encodeURIComponent(id)+'/register',url.origin);
+   const internalHeaders=new Headers(request.headers);internalHeaders.set('Content-Type','application/json');
+   const internalRequest=new Request(internalUrl,{method:'POST',headers:internalHeaders,body:'{}'});
+   const registrationResponse=await handleRetailerWorkflowRoute(internalRequest,env);
+   const registration=await registrationResponse.json().catch(()=>({}));
+   if(!registrationResponse.ok)return reply({ok:false,status:'approved',registration_pending:true,error:registration.error||'Device preparation is pending; retry approval after resolving the issue.'},202,origin);
+   await env.DB.prepare("UPDATE devices SET enrollment_token_hash=NULL,enrollment_expires_at=NULL WHERE imei=? AND org_id=? AND enrollment_status<>'enrolled'").bind(registration.device_imei,a.org_id).run();
+   const refreshed=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND org_id=?').bind(id,a.org_id).first();
+   const deposit=await requestApplicationDeposit(env,refreshed,url.origin);
+   return reply({ok:true,status:'approved',workflow_status:deposit.status==='paid'?'ready_to_provision':deposit.required?'deposit_pending':'ready_to_provision',
+    device_imei:registration.device_imei,payment_code:registration.payment_code,deposit},200,origin);
   }
   const register=path.match(/^\/api\/admin\/retailer\/applications\/([^/]+)\/register$/);
   if(register&&method==='POST'){
