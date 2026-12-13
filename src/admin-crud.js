@@ -373,6 +373,8 @@ export async function handleAdminCrudRoute(request, env, json) {
       if (!device) return jsonError(json, 'Device not found in your organization',404);
       const plan = await env.DB.prepare('SELECT * FROM payment_plans WHERE id=? AND org_id=?').bind(planId,device.org_id).first();
       if (!plan) return jsonError(json, 'Payment plan not found in the device organization',404);
+      const anySchedule = await env.DB.prepare('SELECT COUNT(*) AS count FROM schedules WHERE device_imei=? AND org_id=?').bind(imei,device.org_id).first();
+      if (Number(anySchedule?.count||0)>0) return jsonError(json, 'The original plan is locked once assigned. Use the customer repayment-change request workflow to revise only future installments.',409);
       const existing = await env.DB.prepare("SELECT COUNT(*) AS count FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue')").bind(imei,device.org_id).first();
       if (Number(existing?.count||0)>0) return jsonError(json, 'This device already has unpaid installments. Resolve or review the existing schedule before assigning another plan.',409);
       const explicit = await env.DB.prepare('SELECT installment_number,offset_days,amount_ugx,label FROM plan_installments WHERE plan_id=? AND org_id=? ORDER BY installment_number').bind(planId,device.org_id).all();
