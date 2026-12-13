@@ -164,7 +164,12 @@ async function sendOtp(env, email, otp) {
     const providerBody = await result.text().catch(() => '');
     // Log provider diagnostics, never the API key or OTP.
     console.error('Resend rejected admin OTP email', JSON.stringify({ status: result.status, body: providerBody.slice(0, 1000) }));
-    throw new Error(`Resend rejected OTP email (HTTP ${result.status})`);
+    let providerDetail = '';
+    try {
+      const parsed = JSON.parse(providerBody);
+      providerDetail = [parsed.name, parsed.message].filter(Boolean).join(': ').slice(0, 300);
+    } catch (_) {}
+    throw new Error(`Resend rejected OTP email (HTTP ${result.status}${providerDetail ? `; ${providerDetail}` : ''})`);
   }
 }
 
@@ -189,6 +194,15 @@ export async function handleAdminRoute(request, env) {
       return response({ ok: true, message: 'If this address is authorized, a sign-in code will be sent.' }, 200, origin);
     } catch (error) {
       console.error('Admin OTP request failed:', error.message);
+      try {
+        await env.DB.prepare(`INSERT INTO admin_api_errors
+          (id, route, method, error_code, message, admin_email)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .bind(crypto.randomUUID(), path, request.method, 'OTP_DELIVERY_FAILED', String(error.message || 'OTP delivery failed').slice(0, 500), email)
+          .run();
+      } catch (logError) {
+        console.error('Admin OTP diagnostic write failed:', logError?.message || logError);
+      }
       return response({ error: 'Unable to send a sign-in code right now. Check server configuration.' }, 503, origin);
     }
   }
