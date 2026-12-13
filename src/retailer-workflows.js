@@ -138,6 +138,7 @@ async function requestApplicationDeposit(env,application,origin) {
  const imei=cleanText(device.imei,20);
  const schedule=await env.DB.prepare('SELECT id,amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(imei,application.org_id).first();
  if(!schedule)bad('The approved deposit schedule is missing; no payment was requested',409);
+ if(Number(schedule.amount_due_ugx)!==amount)bad('The approved deposit amount does not match the first repayment schedule. No payment was requested.',409);
  if(Number(schedule.amount_paid_ugx||0)>=Number(schedule.amount_due_ugx||0))return {required:true,status:'paid'};
  const phone=normalizeUgandaMobile(customer.phone);
  let txn=await env.DB.prepare("SELECT id,reference,status,provider_tx_id,provider_payload FROM transactions WHERE device_imei=? AND org_id=? AND provider='rohopay' AND status IN ('pending','processing') ORDER BY id DESC LIMIT 1").bind(imei,application.org_id).first();
@@ -211,7 +212,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(!plan)bad('Selected payment plan no longer exists',409);
     if(Number(plan.has_deposit)===1&&Number(plan.deposit_amount||0)>0){
      const deposit=await env.DB.prepare('SELECT amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(d.imei,orgId).first();
-     if(!deposit||Number(deposit.amount_paid_ugx||0)<Number(deposit.amount_due_ugx||0))bad('The initial deposit must be confirmed by RohoPay before you can provision this device',409);
+     if(!deposit||Number(deposit.amount_due_ugx)!==Number(plan.deposit_amount)||Number(deposit.amount_paid_ugx||0)<Number(deposit.amount_due_ugx))bad('The exact initial deposit must be confirmed by RohoPay before you can provision this device',409);
     }
     const device=await env.DB.prepare('SELECT imei,enrollment_status,payment_code FROM devices WHERE imei=? AND org_id=?').bind(d.imei,orgId).first();
     if(!device)bad('Approved device record not found',404);
@@ -398,8 +399,14 @@ export async function handleRetailerWorkflowRoute(request,env) {
    const d=JSON.parse(a.device_json),c=JSON.parse(a.customer_json),gs=JSON.parse(a.guarantors_json),imei=cleanText(b.imei||d.imei,20);if(!validImei(imei))bad('Enter a valid 15-digit IMEI with a correct check digit');
    const p=await env.DB.prepare('SELECT * FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,a.org_id).first();if(!p)bad('Selected plan no longer exists');
    const exists=await env.DB.prepare('SELECT imei FROM devices WHERE imei=?').bind(imei).first();if(exists)bad('This IMEI is already registered',409);
-   const installments=await env.DB.prepare('SELECT installment_number,offset_days,amount_ugx FROM plan_installments WHERE plan_id=? AND org_id=? ORDER BY installment_number').bind(a.plan_id,a.org_id).all();
+   const installments=await env.DB.prepare('SELECT installment_number,offset_days,amount_ugx,label FROM plan_installments WHERE plan_id=? AND org_id=? ORDER BY installment_number').bind(a.plan_id,a.org_id).all();
    let scheduleRows=installments.results||[];
+   const depositAmount=Number(p.has_deposit)===1?Math.round(Number(p.deposit_amount||0)):0;
+   if(scheduleRows.length&&depositAmount>0){
+    const depositIndex=scheduleRows.findIndex(row=>String(row.label||'').trim().toLowerCase()==='deposit');
+    if(depositIndex>=0){const depositRow=scheduleRows.splice(depositIndex,1)[0];scheduleRows=[depositRow,...scheduleRows];}
+    else scheduleRows=[{installment_number:1,offset_days:Number(p.deposit_due_days||0),amount_ugx:depositAmount,label:'Deposit'},...scheduleRows];
+   }
    if(!scheduleRows.length){
     const count=Math.max(1,Math.min(2000,Number(p.installment_count||p.period_count||1)));
     const frequency=String(p.frequency||p.period_type||'monthly').toLowerCase();
@@ -408,6 +415,8 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(Number(p.has_deposit)===1&&Number(p.deposit_amount)>0) scheduleRows.push({installment_number:1,offset_days:Number(p.deposit_due_days||0),amount_ugx:Number(p.deposit_amount)});
     for(let i=0;i<count;i++) scheduleRows.push({installment_number:scheduleRows.length+1,offset_days:stepDays===0?null:i*stepDays,amount_ugx:Number(p.amount_per_period||Math.ceil(Number(p.total_amount_ugx||0)/count)),month_index:stepDays===0?i:null});
    }
+   scheduleRows=scheduleRows.map((row,index)=>({...row,installment_number:index+1}));
+   if(depositAmount>0&&Number(scheduleRows[0]?.amount_ugx||0)!==depositAmount)bad('The initial deposit must be the first repayment schedule item before the application can be approved',409);
    const rate=Number(a.commission_rate_percent),amount=Math.round(Number(a.selling_price_ugx)*rate/100),customerMedia=c.media||{},now=new Date();
    const startDate=cleanText(b.start_date,10)||now.toISOString().slice(0,10);
    if(!/^\d{4}-\d{2}-\d{2}$/.test(startDate)||Number.isNaN(Date.parse(startDate+'T00:00:00.000Z'))||new Date(startDate+'T00:00:00.000Z').toISOString().slice(0,10)!==startDate)bad('Enter a valid first installment date');
