@@ -417,6 +417,8 @@ export async function handleRetailerWorkflowRoute(request,env) {
    }
    scheduleRows=scheduleRows.map((row,index)=>({...row,installment_number:index+1}));
    if(depositAmount>0&&Number(scheduleRows[0]?.amount_ugx||0)!==depositAmount)bad('The initial deposit must be the first repayment schedule item before the application can be approved',409);
+   const scheduleTotal=Math.round(scheduleRows.reduce((sum,row)=>sum+Number(row.amount_ugx||0),0));
+   if(scheduleTotal!==Math.round(Number(p.total_amount_ugx||0)))bad('The saved installment schedule does not match the plan total. Admin must correct the plan schedule before approval.',409);
    const rate=Number(a.commission_rate_percent),amount=Math.round(Number(a.selling_price_ugx)*rate/100),customerMedia=c.media||{},now=new Date();
    const startDate=cleanText(b.start_date,10)||now.toISOString().slice(0,10);
    if(!/^\d{4}-\d{2}-\d{2}$/.test(startDate)||Number.isNaN(Date.parse(startDate+'T00:00:00.000Z'))||new Date(startDate+'T00:00:00.000Z').toISOString().slice(0,10)!==startDate)bad('Enter a valid first installment date');
