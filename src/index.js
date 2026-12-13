@@ -515,13 +515,13 @@ export default {
       }
       if (path === '/api/admin/repayment-change-requests' && request.method === 'GET') {
         await ensureRepaymentChangeRequestsTable(env);
-        const rows=await env.DB.prepare(\`SELECT r.*,d.customer_name,d.customer_phone,c.full_name AS kyc_customer_name,rc.retailer_email
+        const rows=await env.DB.prepare(`SELECT r.*,d.customer_name,d.customer_phone,c.full_name AS kyc_customer_name,rc.retailer_email
           FROM repayment_change_requests r
           LEFT JOIN devices d ON d.imei=r.device_imei AND d.org_id=r.org_id
           LEFT JOIN (SELECT imei,org_id,MAX(id) AS max_id FROM customers GROUP BY imei,org_id) latest ON latest.imei=r.device_imei AND latest.org_id=r.org_id
           LEFT JOIN customers c ON c.id=latest.max_id
           LEFT JOIN retailer_device_commissions rc ON rc.device_imei=r.device_imei AND rc.org_id=r.org_id
-          WHERE (?=1 OR r.org_id=?) ORDER BY r.created_at DESC LIMIT 200\`).bind(requestAdmin?.role==='SUPER_ADMIN'?1:0,requestAdmin?.org_id||null).all();
+          WHERE (?=1 OR r.org_id=?) ORDER BY r.created_at DESC LIMIT 200`).bind(requestAdmin?.role==='SUPER_ADMIN'?1:0,requestAdmin?.org_id||null).all();
         return json({requests:rows.results||[]});
       }
       const repaymentDecision=path.match(/^\/api\/admin\/repayment-change-requests\/([^/]+)\/decision$/);
