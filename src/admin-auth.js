@@ -153,7 +153,7 @@ async function sendOtp(env, email, otp) {
     headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       // Match the sender used by the supplied working Resend example.
-      from: 'Signal <onboarding@resend.dev>',
+      from: env.RESEND_FROM || 'Signal <onboarding@resend.dev>',
       to: email,
       subject: 'Your Signal admin sign-in code',
       html: `<h1 style="color:#2563eb">Signal Admin Login</h1><p>Your sign-in code is:</p><h2 style="font-family:monospace;font-size:36px;letter-spacing:8px">${otp}</h2><p>This code expires in ${OTP_TTL_MINUTES} minutes. If you did not request it, ignore this email.</p>`,
