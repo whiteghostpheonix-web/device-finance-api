@@ -156,6 +156,20 @@ export async function handleAdminCrudRoute(request, env, json) {
       return json({success:true,amendment_id:id,kyc_status:'amended_pending_review'});
     }
 
+    const verifyCustomerKycMatch = path.match(/^\/api\/customers\/([^/]+)\/verify-kyc$/);
+    if (verifyCustomerKycMatch && method === 'POST') {
+      const imei=decodeURIComponent(verifyCustomerKycMatch[1]),device=await scopedDevice(env,admin,imei);
+      if(!device)return jsonError(json,'Device not found in your organization',404);
+      const customer=await env.DB.prepare('SELECT * FROM customers WHERE imei=? AND org_id=? ORDER BY id DESC LIMIT 1').bind(imei,device.org_id).first();
+      if(!customer)return jsonError(json,'Customer KYC record not found',404);
+      if(!validNin(customer.nin)||!customer.full_name||!customer.id_front_url||!customer.id_back_url)return jsonError(json,'Customer KYC requires a valid Uganda NIN and both saved ID images before verification',409);
+      await env.DB.batch([
+        env.DB.prepare("UPDATE customers SET nin_verified=1,kyc_status='verified',updated_at=CURRENT_TIMESTAMP WHERE imei=? AND org_id=?").bind(imei,device.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('customer',?,'customer_kyc_verified',?,?)").bind(imei,JSON.stringify({verified_by:admin.email}),device.org_id),
+      ]);
+      return json({success:true,kyc_verified:true,kyc_locked:device.enrollment_status==='enrolled'});
+    }
+
     const customerMatch = path.match(/^\/api\/customers\/([^/]+)$/);
     if (customerMatch && method === 'GET') {
       const imei = decodeURIComponent(customerMatch[1]);
