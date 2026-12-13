@@ -53,8 +53,8 @@ async function hydrateMedia(env, row, fields) {
 
 async function scopedDevice(env, admin, imei) {
   return admin.role === 'SUPER_ADMIN'
-    ? env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone FROM devices WHERE imei = ?').bind(imei).first()
-    : env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone FROM devices WHERE imei = ? AND org_id = ?').bind(imei, admin.org_id).first();
+    ? env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone, enrollment_status FROM devices WHERE imei = ?').bind(imei).first()
+    : env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone, enrollment_status FROM devices WHERE imei = ? AND org_id = ?').bind(imei, admin.org_id).first();
 }
 
 function buildInstallments(plan) {
@@ -130,6 +130,7 @@ export async function handleAdminCrudRoute(request, env, json) {
       if (!imei || !fullName) return jsonError(json, 'Device IMEI and customer full name are required');
       const device = await scopedDevice(env, admin, imei);
       if (!device) return jsonError(json, 'Device not found in your organization', 404);
+      if (device.enrollment_status === 'enrolled') return jsonError(json, 'Customer KYC is locked after successful DPC provisioning. Use the audited amendment process for any correction.', 409);
       const orgId = device.org_id || (admin.org_id || ORG_FALLBACK);
       const existing = await env.DB.prepare('SELECT * FROM customers WHERE imei = ? AND org_id = ? ORDER BY id DESC LIMIT 1').bind(imei, orgId).first();
       const income = body.monthly_income === null || body.monthly_income === '' || body.monthly_income === undefined ? null : Number(body.monthly_income);
@@ -161,6 +162,7 @@ export async function handleAdminCrudRoute(request, env, json) {
       if (![1, 2].includes(slot)) return jsonError(json, 'Guarantor slot must be 1 or 2');
       const device = await scopedDevice(env, admin, imei);
       if (!device) return jsonError(json, 'Device not found in your organization', 404);
+      if (device.enrollment_status === 'enrolled') return jsonError(json, 'Customer KYC is locked after successful DPC provisioning. Use the audited amendment process for any correction.', 409);
       const orgId = device.org_id || (admin.org_id || ORG_FALLBACK);
       const fullName = textOf(body.full_name, 160), phone = textOf(body.phone, 40);
       if (!fullName && !phone) return jsonError(json, 'Enter a guarantor name or phone number');
@@ -175,6 +177,24 @@ export async function handleAdminCrudRoute(request, env, json) {
       }
       await env.DB.prepare(`UPDATE devices SET guarantor${slot}_name=?,guarantor${slot}_phone=?,guarantor${slot}_nin=? WHERE imei=? AND org_id=?`).bind(fullName || null, phone || null, nin, imei, orgId).run();
       return json({ success: true, slot });
+    }
+
+    const verifyRetailerKycMatch = path.match(/^\/api\/resellers\/([^/]+)\/verify-kyc$/);
+    if (verifyRetailerKycMatch && method === 'POST') {
+      const email = emailOf(decodeURIComponent(verifyRetailerKycMatch[1]));
+      const row = admin.role === 'SUPER_ADMIN'
+        ? await env.DB.prepare('SELECT * FROM resellers WHERE lower(email)=?').bind(email).first()
+        : await env.DB.prepare('SELECT * FROM resellers WHERE lower(email)=? AND org_id=?').bind(email, admin.org_id).first();
+      if (!row) return jsonError(json, 'Retailer not found', 404);
+      if (Number(row.nin_verified) === 1) return json({ success: true, kyc_locked: true, already_locked: true });
+      if (!validNin(row.nin) || !row.id_front_url || !row.id_back_url) {
+        return jsonError(json, 'Retailer KYC requires a valid NIN and both saved ID images before it can be locked', 409);
+      }
+      await env.DB.batch([
+        env.DB.prepare('UPDATE resellers SET nin_verified=1, updated_at=CURRENT_TIMESTAMP WHERE lower(email)=? AND org_id=? AND nin_verified=0').bind(email, row.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('retailer',?,'retailer_kyc_locked',?,?)").bind(email, JSON.stringify({ locked_by: admin.email, reason: 'onboarding_verified' }), row.org_id),
+      ]);
+      return json({ success: true, kyc_locked: true });
     }
 
     const resellerMatch = path.match(/^\/api\/resellers\/([^/]+)$/);
@@ -196,11 +216,20 @@ export async function handleAdminCrudRoute(request, env, json) {
       const org = await env.DB.prepare("SELECT id FROM organizations WHERE id=? AND status='active'").bind(orgId).first();
       if (!org) return jsonError(json, 'Organization not found or inactive', 404);
       const existing = await env.DB.prepare('SELECT * FROM resellers WHERE lower(email)=? AND org_id=?').bind(email, orgId).first();
+      const kycLocked = Number(existing?.nin_verified) === 1;
+      if (kycLocked) {
+        const changed = (body.name !== undefined && textOf(body.name,160) !== String(existing.name || '')) ||
+          (body.nin !== undefined && textOf(body.nin,32).toUpperCase() !== String(existing.nin || '')) ||
+          (body.address !== undefined && textOf(body.address,1000) !== String(existing.address || '')) ||
+          (body.occupation !== undefined && textOf(body.occupation,120) !== String(existing.occupation || ''));
+        if (changed) return jsonError(json, 'Retailer KYC is locked after onboarding verification. Use the audited amendment process for any correction.', 409);
+      }
       const media = {};
       for (const [input, column] of Object.entries({photo_base64:'photo_url',id_front_base64:'id_front_url',id_back_base64:'id_back_url'})) {
+        if (kycLocked && column !== 'photo_url') { media[column] = existing?.[column] || null; continue; }
         media[column] = body[input] ? await savePrivateImage(env, orgId, email, column, body[input]) : existing?.[column] || null;
       }
-      const values = [textOf(body.name,160),textOf(body.phone,40),textOf(body.region,120),media.photo_url,textOf(body.address,1000),textOf(body.nin,32).toUpperCase(),media.id_front_url,media.id_back_url,textOf(body.occupation,120),0,email,orgId];
+      const values = [kycLocked ? existing.name : textOf(body.name,160),textOf(body.phone,40),textOf(body.region,120),media.photo_url,kycLocked ? existing.address : textOf(body.address,1000),kycLocked ? existing.nin : textOf(body.nin,32).toUpperCase(),media.id_front_url,media.id_back_url,kycLocked ? existing.occupation : textOf(body.occupation,120),kycLocked ? 1 : 0,email,orgId];
       if (existing) {
         await env.DB.prepare(`UPDATE resellers SET name=?,phone=?,region=?,photo_url=?,address=?,nin=?,id_front_url=?,id_back_url=?,occupation=?,nin_verified=?,updated_at=CURRENT_TIMESTAMP WHERE email=? AND org_id=?`).bind(...values).run();
       } else {
