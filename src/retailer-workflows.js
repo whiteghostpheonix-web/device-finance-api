@@ -281,7 +281,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(!cleanText(c.full_name)||!cleanText(c.nin))bad('Customer full name and NIN are required');
     const selectedPlanForDeposit=await env.DB.prepare('SELECT has_deposit,deposit_amount FROM payment_plans WHERE id=? AND org_id=?').bind(planId,orgId).first();if(Number(selectedPlanForDeposit?.has_deposit)===1&&Number(selectedPlanForDeposit?.deposit_amount||0)>0)normalizeUgandaMobile(c.phone);
     if(!/^(CM|CF)[A-Z0-9]{12}$/.test(cleanText(c.nin,30).toUpperCase()))bad('Enter a valid Uganda NIN (CM/CF plus 12 characters)');
-    if(g.length>2||g.some(x=>(cleanText(x.full_name)||cleanText(x.phone))&&(!cleanText(x.full_name)||!cleanText(x.phone))))bad('Complete both name and phone for each guarantor you enter');
+    if(g.length>2||g.some(x=>(cleanText(x.full_name)||cleanText(x.phone)||cleanText(x.relationship))&&(!cleanText(x.full_name)||!cleanText(x.phone)||!cleanText(x.relationship))))bad('Complete name, phone and relationship for each guarantor you enter');
     const imei=cleanText(d.imei,20);
     if(!validImei(imei))bad('Enter a valid 15-digit IMEI with a correct check digit');
     d.imei=imei;
