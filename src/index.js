@@ -3,7 +3,7 @@ import { sendFcm } from './fcm.js';
 import { handleAdminRequest } from './admin.js';
 import { ensureAdminTables, getRequestAdmin, handleAdminRoute, isAdminProtectedPath } from './admin-auth.js';
 import { handleAdminWorkflowRoute } from './admin-workflows.js';
-import { handleRetailerWorkflowRoute } from './retailer-workflows.js';
+import { handleRetailerWorkflowRoute, notifyRetailer, notifyAdmins } from './retailer-workflows.js';
 import { handleAdminPlansRoute } from './admin-plans.js';
 import { handleAdminCrudRoute } from './admin-crud.js';
 
@@ -262,6 +262,8 @@ async function detectOverdue(env) {
             env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,'overdue_locked','system','scheduler','device_locked_overdue',JSON.stringify({device_imei:imei}),applicationLink.org_id),
             env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,'device_overdue_locked','Device '+imei+' has overdue instalments and has been locked. Contact the customer and follow the approved repayment process.',applicationLink.org_id),
           ]);
+          await notifyRetailer(env,applicationLink.retailer_email,applicationLink.org_id,'device_overdue_locked','Device '+imei+' has overdue instalments and is now locked.');
+          await notifyAdmins(env,applicationLink.org_id,'device_overdue_locked','Device '+imei+' was locked because instalments are overdue.');
         }
       } catch (workflowEventError) {
         console.error('Retailer overdue event could not be recorded', { imei, message: workflowEventError?.message });
@@ -740,6 +742,8 @@ export default {
                    VALUES(?, ?, 'commission_provisioned', ?, ?)`
                 ).bind(crypto.randomUUID(), commission.retailer_email,
                   `Commission for ${commission.device_model} (${imei}) is now payable after successful DPC provisioning: UGX ${Number(commission.commission_amount_ugx).toLocaleString('en-US')}.`, device.org_id).run();
+                await notifyRetailer(env,commission.retailer_email,device.org_id,'commission_provisioned','Commission for '+commission.device_model+' ('+imei+') is now payable: UGX '+Number(commission.commission_amount_ugx).toLocaleString('en-US')+'.');
+                await notifyAdmins(env,device.org_id,'commission_provisioned','Retailer commission was earned for device '+imei+'.');
               } catch (notificationError) {
                 console.error('Retailer commission notification failed after DPC enrollment', { imei, message: notificationError?.message });
               }
@@ -1395,6 +1399,8 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
               env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,depositFailed?'deposit_failed':'payment_failed','system','ROHOPay',depositFailed?'initial_deposit_failed':'repayment_failed',JSON.stringify({reference:merchantRef,amount_ugx:Number(txn.amount_ugx)}),applicationLink.org_id),
               env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,depositFailed?'deposit_failed':'payment_failed',depositFailed?'The customer initial deposit was not completed. The admin can safely retry the request after checking the payment status.':'A customer repayment attempt failed or expired. Check the payment status before retrying.',applicationLink.org_id),
             ]);
+            await notifyRetailer(env,applicationLink.retailer_email,applicationLink.org_id,depositFailed?'deposit_failed':'payment_failed',depositFailed?'The initial deposit was not completed. The admin will check the provider status before any retry.':'A customer repayment attempt failed or expired.');
+            await notifyAdmins(env,applicationLink.org_id,depositFailed?'deposit_failed':'payment_failed','A ROHOPay payment attempt failed for device '+txn.device_imei+'.');
           }
           } catch (workflowEventError) {
             console.error('Retailer failure event could not be recorded after payment failure', { transaction_id: txn.id, message: workflowEventError?.message });
@@ -1487,6 +1493,8 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
             env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,workflowEventStatus,'system','ROHOPay',isDepositPayment?'initial_deposit_paid':workflowEventStatus,JSON.stringify({reference:merchantRef,amount_ugx:amount,schedule_ids_paid:paidScheduleIds}),applicationLink.org_id),
             env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,isDepositPayment?'deposit_paid':workflowEventStatus,isDepositPayment?'The initial deposit was confirmed by RohoPay. The device is now ready for retailer DPC provisioning.':workflowEventStatus==='completed'?'The customer has completed all scheduled repayments.':'A customer repayment was confirmed by RohoPay.',applicationLink.org_id),
           ]);
+          await notifyRetailer(env,applicationLink.retailer_email,applicationLink.org_id,isDepositPayment?'deposit_paid':workflowEventStatus,isDepositPayment?'The initial deposit is confirmed. The device is ready for retailer DPC provisioning.':workflowEventStatus==='completed'?'The customer has completed all repayments.':'A customer repayment was confirmed.');
+          await notifyAdmins(env,applicationLink.org_id,isDepositPayment?'deposit_paid':workflowEventStatus,'A ROHOPay payment was confirmed for device '+txn.device_imei+'.');
         }
 
         } catch (workflowEventError) {
