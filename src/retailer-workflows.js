@@ -77,13 +77,13 @@ async function applicationHistoryMap(env,rows,isSuperAdmin,orgId) {
  const map={};for(const event of q.results||[]){(map[event.application_id] ||= []).push(event);}return map;
 }
 
-async function notifyRetailer(env,email,orgId,kind,message) {
+export async function notifyRetailer(env,email,orgId,kind,message) {
  try {
   const row=await env.DB.prepare('SELECT fcm_token FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
   if(row?.fcm_token)await sendFcm(env,row.fcm_token,{type:'retailer_notification',kind,title:kind,body:message,screen:'notifications'});
  } catch(error) { console.error('Retailer FCM notification failed',{email,kind,message:error?.message}); }
 }
-async function notifyAdmins(env,orgId,kind,message) {
+export async function notifyAdmins(env,orgId,kind,message) {
  try {
   const q=await env.DB.prepare("SELECT fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN') AND fcm_token IS NOT NULL").bind(orgId).all();
   await Promise.all((q.results||[]).map(row=>sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'retailer-applications'}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}))));
