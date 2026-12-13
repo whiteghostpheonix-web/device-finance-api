@@ -162,7 +162,7 @@ export async function handleAdminCrudRoute(request, env, json) {
       const device = await scopedDevice(env, admin, imei);
       if (!device) return jsonError(json, 'Device not found', 404);
       const customer = await env.DB.prepare('SELECT * FROM customers WHERE imei = ? AND org_id = ? ORDER BY id DESC LIMIT 1').bind(imei, device.org_id).first();
-      const guarantors = await env.DB.prepare('SELECT * FROM guarantors WHERE customer_imei = ? AND org_id = ? ORDER BY slot').bind(imei, device.org_id).all();
+      const guarantors = await env.DB.prepare('SELECT id,customer_imei,slot,full_name,phone,relationship,address,occupation,photo_url,id_front_url,org_id,created_at,updated_at FROM guarantors WHERE customer_imei = ? AND org_id = ? ORDER BY slot').bind(imei, device.org_id).all();
       const hydratedCustomer = await hydrateMedia(env, customer, ['photo_url','photo_with_reseller_url','device_photo_url','id_front_url','id_back_url']);
       const hydratedGuarantors = await Promise.all((guarantors.results || []).map(row => hydrateMedia(env, row, ['photo_url','id_front_url'])));
       return json({ customer: hydratedCustomer, guarantors: hydratedGuarantors });
@@ -231,18 +231,17 @@ export async function handleAdminCrudRoute(request, env, json) {
       if (!device) return jsonError(json, 'Device not found in your organization', 404);
       if (device.enrollment_status === 'enrolled') return jsonError(json, 'Customer KYC is locked after successful DPC provisioning. Use the audited amendment process for any correction.', 409);
       const orgId = device.org_id || (admin.org_id || ORG_FALLBACK);
-      const fullName = textOf(body.full_name, 160), phone = textOf(body.phone, 40);
-      if (!fullName && !phone) return jsonError(json, 'Enter a guarantor name or phone number');
+      const fullName = textOf(body.full_name, 160), phone = textOf(body.phone, 40), relationship=textOf(body.relationship,100);
+      if (!fullName || !phone || !relationship) return jsonError(json, 'Enter guarantor name, phone and relationship');
       const existing = await env.DB.prepare('SELECT id,photo_url,id_front_url FROM guarantors WHERE customer_imei=? AND slot=? AND org_id=? ORDER BY id DESC LIMIT 1').bind(imei, slot, orgId).first();
       const photo = body.photo_base64 ? await savePrivateImage(env, orgId, `${imei}-guarantor-${slot}`, 'photo', body.photo_base64) : existing?.photo_url || null;
       const idFront = body.id_front_base64 ? await savePrivateImage(env, orgId, `${imei}-guarantor-${slot}`, 'id-front', body.id_front_base64) : existing?.id_front_url || null;
-      const nin = textOf(body.nin, 32).toUpperCase() || null;
       if (existing) {
-        await env.DB.prepare(`UPDATE guarantors SET full_name=?,phone=?,nin=?,relationship=?,address=?,occupation=?,photo_url=?,id_front_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND org_id=?`).bind(fullName || null, phone || null, nin, textOf(body.relationship, 100) || null, textOf(body.address, 1000) || null, textOf(body.occupation, 120) || null, photo, idFront, existing.id, orgId).run();
+        await env.DB.prepare(`UPDATE guarantors SET full_name=?,phone=?,relationship=?,address=?,occupation=?,photo_url=?,id_front_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND org_id=?`).bind(fullName, phone, relationship, textOf(body.address, 1000) || null, textOf(body.occupation, 120) || null, photo, idFront, existing.id, orgId).run();
       } else {
-        await env.DB.prepare(`INSERT INTO guarantors(customer_imei,slot,full_name,phone,nin,relationship,address,occupation,photo_url,id_front_url,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).bind(imei, slot, fullName || null, phone || null, nin, textOf(body.relationship, 100) || null, textOf(body.address, 1000) || null, textOf(body.occupation, 120) || null, photo, idFront, orgId).run();
+        await env.DB.prepare(`INSERT INTO guarantors(customer_imei,slot,full_name,phone,relationship,address,occupation,photo_url,id_front_url,org_id) VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(imei, slot, fullName, phone, relationship, textOf(body.address, 1000) || null, textOf(body.occupation, 120) || null, photo, idFront, orgId).run();
       }
-      await env.DB.prepare(`UPDATE devices SET guarantor${slot}_name=?,guarantor${slot}_phone=?,guarantor${slot}_nin=? WHERE imei=? AND org_id=?`).bind(fullName || null, phone || null, nin, imei, orgId).run();
+      await env.DB.prepare(`UPDATE devices SET guarantor${slot}_name=?,guarantor${slot}_phone=? WHERE imei=? AND org_id=?`).bind(fullName, phone, imei, orgId).run();
       return json({ success: true, slot });
     }
 
