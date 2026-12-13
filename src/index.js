@@ -1355,6 +1355,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
           await env.DB.prepare(
             `INSERT OR IGNORE INTO webhook_events (provider, event_id, event_type, payload) VALUES ('rohopay', ?, ?, ?)`
           ).bind(String(eventId), eventName || 'payment.failed', rawBody).run();
+          try {
           const applicationLink=await env.DB.prepare('SELECT application_id,retailer_email,org_id FROM retailer_device_commissions WHERE device_imei=? AND org_id=?').bind(txn.device_imei,txn.org_id).first();
           if(applicationLink){
             await ensureRetailerApplicationEvents(env);
@@ -1363,6 +1364,9 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
               env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,depositFailed?'deposit_failed':'payment_failed','system','ROHOPay',depositFailed?'initial_deposit_failed':'repayment_failed',JSON.stringify({reference:merchantRef,amount_ugx:Number(txn.amount_ugx)}),applicationLink.org_id),
               env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,depositFailed?'deposit_failed':'payment_failed',depositFailed?'The customer initial deposit was not completed. The admin can safely retry the request after checking the payment status.':'A customer repayment attempt failed or expired. Check the payment status before retrying.',applicationLink.org_id),
             ]);
+          }
+          } catch (workflowEventError) {
+            console.error('Retailer failure event could not be recorded after payment failure', { transaction_id: txn.id, message: workflowEventError?.message });
           }
           return json({ received: true, status: 'failed' });
         }
@@ -1441,6 +1445,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         }
         await env.DB.batch(statements);
 
+        try {
         const applicationLink=await env.DB.prepare('SELECT application_id,retailer_email,org_id FROM retailer_device_commissions WHERE device_imei=? AND org_id=?').bind(txn.device_imei,txn.org_id).first();
         if(applicationLink){
           await ensureRetailerApplicationEvents(env);
@@ -1451,6 +1456,10 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
             env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,workflowEventStatus,'system','ROHOPay',isDepositPayment?'initial_deposit_paid':workflowEventStatus,JSON.stringify({reference:merchantRef,amount_ugx:amount,schedule_ids_paid:paidScheduleIds}),applicationLink.org_id),
             env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,isDepositPayment?'deposit_paid':workflowEventStatus,isDepositPayment?'The initial deposit was confirmed by RohoPay. The device is now ready for retailer DPC provisioning.':workflowEventStatus==='completed'?'The customer has completed all scheduled repayments.':'A customer repayment was confirmed by RohoPay.',applicationLink.org_id),
           ]);
+        }
+
+        } catch (workflowEventError) {
+          console.error('Retailer payment event could not be recorded after confirmed payment', { transaction_id: txn.id, message: workflowEventError?.message });
         }
 
         const overdueLeft = await env.DB.prepare(
