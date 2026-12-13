@@ -233,9 +233,10 @@ export async function handleRetailerWorkflowRoute(request,env) {
      const deposit=await env.DB.prepare('SELECT amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(d.imei,orgId).first();
      if(!deposit||Number(deposit.amount_due_ugx)!==Number(plan.deposit_amount)||Number(deposit.amount_paid_ugx||0)<Number(deposit.amount_due_ugx))bad('The exact initial deposit must be confirmed by RohoPay before you can provision this device',409);
     }
-    const device=await env.DB.prepare('SELECT imei,enrollment_status,payment_code FROM devices WHERE imei=? AND org_id=?').bind(d.imei,orgId).first();
+    const device=await env.DB.prepare('SELECT imei,enrollment_status,payment_code,enrollment_expires_at FROM devices WHERE imei=? AND org_id=?').bind(d.imei,orgId).first();
     if(!device)bad('Approved device record not found',404);
     if(device.enrollment_status==='enrolled')return reply({ok:true,already_provisioned:true,device_imei:d.imei},200,origin);
+    if(device.enrollment_expires_at&&Date.parse(device.enrollment_expires_at)<=Date.now())await recordApplicationEvent(env,id,orgId,'provisioning_failed','system','DPC','enrollment_token_expired',{device_imei:d.imei,expired_at:device.enrollment_expires_at});
     const token=randomToken(),tokenHash=await sha(token),expires=new Date(Date.now()+24*60*60*1000).toISOString();
     await env.DB.prepare("UPDATE devices SET enrollment_token_hash=?,enrollment_expires_at=?,enrollment_status='pending' WHERE imei=? AND org_id=? AND enrollment_status<>'enrolled'").bind(tokenHash,expires,d.imei,orgId).run();
     await recordApplicationEvent(env,id,orgId,'provisioning','retailer',email,'retailer_started_provisioning',{device_imei:d.imei});
