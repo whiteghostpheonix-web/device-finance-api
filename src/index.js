@@ -645,7 +645,7 @@ export default {
         const digestBytes = new Uint8Array(digest);
         const sha256 = [...digestBytes].map(b => b.toString(16).padStart(2, '0')).join('');
         const sha256_base64 = btoa(String.fromCharCode(...digestBytes));
-        return json({ version: '0.2.7', version_code: 27, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
+        return json({ version: '0.3.2', version_code: 29, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
       }
 
       // ── Health ────────────────────────────────
