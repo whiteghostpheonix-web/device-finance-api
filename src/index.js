@@ -247,6 +247,18 @@ async function detectOverdue(env) {
     if (device && device.status !== 'locked') {
       await env.DB.prepare(`UPDATE devices SET status = 'locked' WHERE imei = ?`).bind(imei).run();
       results.devices_locked++;
+      try {
+        const applicationLink=await env.DB.prepare('SELECT application_id,retailer_email,org_id FROM retailer_device_commissions WHERE device_imei=?').bind(imei).first();
+        if(applicationLink){
+          await ensureRetailerApplicationEvents(env);
+          await env.DB.batch([
+            env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.application_id,'overdue_locked','system','scheduler','device_locked_overdue',JSON.stringify({device_imei:imei}),applicationLink.org_id),
+            env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),applicationLink.retailer_email,'device_overdue_locked','Device '+imei+' has overdue instalments and has been locked. Contact the customer and follow the approved repayment process.',applicationLink.org_id),
+          ]);
+        }
+      } catch (workflowEventError) {
+        console.error('Retailer overdue event could not be recorded', { imei, message: workflowEventError?.message });
+      }
     }
     const cmd = await queueCommand(env, imei, 'LOCK', 'overdue');
     if (cmd.deduplicated) results.commands_deduplicated++; else results.commands_queued++;
