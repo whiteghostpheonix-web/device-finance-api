@@ -41,7 +41,7 @@ async function sendDeviceNotification(env,imei,title,message,data={}) {
 async function ensureNotificationTokenColumns(env) {
   for (const table of ['admins','resellers']) {
     const cols=await env.DB.prepare('PRAGMA table_info('+table+')').all();
-    if(!(cols.results||[]).some(col=>col.name==='fcm_token'))await env.DB.prepare('ALTER TABLE '+table+' ADD COLUMN fcm_token TEXT').run();
+    if(!(cols.results||[]).some(col=>col.name==='fcm_token')){try{await env.DB.prepare('ALTER TABLE '+table+' ADD COLUMN fcm_token TEXT').run();}catch(error){if(!String(error?.message||error).toLowerCase().includes('duplicate column'))throw error;}}
   }
 }
 
