@@ -500,7 +500,8 @@ export default {
         const rows=await env.DB.prepare(\`SELECT r.*,d.customer_name,d.customer_phone,c.full_name AS kyc_customer_name,rc.retailer_email
           FROM repayment_change_requests r
           LEFT JOIN devices d ON d.imei=r.device_imei AND d.org_id=r.org_id
-          LEFT JOIN customers c ON c.imei=r.device_imei AND c.org_id=r.org_id
+          LEFT JOIN (SELECT imei,org_id,MAX(id) AS max_id FROM customers GROUP BY imei,org_id) latest ON latest.imei=r.device_imei AND latest.org_id=r.org_id
+          LEFT JOIN customers c ON c.id=latest.max_id
           LEFT JOIN retailer_device_commissions rc ON rc.device_imei=r.device_imei AND rc.org_id=r.org_id
           WHERE (?=1 OR r.org_id=?) ORDER BY r.created_at DESC LIMIT 200\`).bind(requestAdmin?.role==='SUPER_ADMIN'?1:0,requestAdmin?.org_id||null).all();
         return json({requests:rows.results||[]});
@@ -541,7 +542,7 @@ export default {
         const statements=[
           env.DB.prepare("UPDATE repayment_change_requests SET status='applying' WHERE id=? AND status='pending' AND ROUND(COALESCE((SELECT SUM(CASE WHEN amount_due_ugx>amount_paid_ugx THEN amount_due_ugx-amount_paid_ugx ELSE 0 END) FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue')),0))=? AND (SELECT COUNT(*) FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND amount_due_ugx>amount_paid_ugx)=? AND (SELECT COUNT(*) FROM transactions WHERE device_imei=? AND org_id=? AND status IN ('pending','processing'))=0").bind(id,row.device_imei,row.org_id,outstanding,row.device_imei,row.org_id,current.length,row.device_imei,row.org_id),
           env.DB.prepare("UPDATE schedules SET status='superseded' WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND EXISTS(SELECT 1 FROM repayment_change_requests WHERE id=? AND status='applying')").bind(row.device_imei,row.org_id,id),
-          ...newSchedule.map(item=>env.DB.prepare("INSERT INTO schedules(device_imei,plan_id,installment_number,due_date,amount_due_ugx,amount_paid_ugx,status,org_id) SELECT ?,?,?,?,?,0,'pending',? WHERE EXISTS(SELECT 1 FROM repayment_change_requests WHERE id=? AND status='applying') AND NOT EXISTS(SELECT 1 FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue'))").bind(row.device_imei,planId,item.installment_number,item.due_date,item.amount_due_ugx,row.org_id,id,row.device_imei,row.org_id)),
+          ...newSchedule.map(item=>env.DB.prepare("INSERT INTO schedules(device_imei,plan_id,installment_number,due_date,amount_due_ugx,amount_paid_ugx,status,org_id) SELECT ?,?,?,?,?,0,'pending',? WHERE EXISTS(SELECT 1 FROM repayment_change_requests WHERE id=? AND status='applying')").bind(row.device_imei,planId,item.installment_number,item.due_date,item.amount_due_ugx,row.org_id,id)),
           env.DB.prepare("UPDATE repayment_change_requests SET status='approved',outstanding_balance_ugx=?,approved_schedule_json=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='applying'").bind(outstanding,JSON.stringify(newSchedule),requestAdmin.email,id),
           env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('repayment_change_request',?,'approved',?,?)").bind(id,JSON.stringify({reviewed_by:requestAdmin.email,outstanding_balance_ugx:outstanding,new_schedule:newSchedule}),row.org_id),
         ];
