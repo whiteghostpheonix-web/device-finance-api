@@ -160,6 +160,41 @@ export async function handleAdminCrudRoute(request, env, json) {
       return json({success:true,amendment_id:id,kyc_status:'amended_pending_review'});
     }
 
+    const guarantorAmendmentMatch = path.match(/^\/api\/customers\/([^/]+)\/guarantors\/(\d+)\/kyc-amendments$/);
+    if (guarantorAmendmentMatch && method === 'POST') {
+      if(admin.role!=='SUPER_ADMIN')return jsonError(json,'Only a super admin can authorize a locked guarantor KYC amendment',403);
+      const imei=decodeURIComponent(guarantorAmendmentMatch[1]),guarantorId=Number(guarantorAmendmentMatch[2]);
+      const device=await scopedDevice(env,admin,imei);
+      if(!device||device.enrollment_status!=='enrolled')return jsonError(json,'A provisioned device is required for an exceptional guarantor KYC amendment',409);
+      const current=await env.DB.prepare('SELECT * FROM guarantors WHERE id=? AND customer_imei=? AND org_id=?').bind(guarantorId,imei,device.org_id).first();
+      if(!current)return jsonError(json,'Guarantor record not found',404);
+      const b=await request.json().catch(()=>null),reason=textOf(b?.reason,1000);
+      if(!b||reason.length<10)return jsonError(json,'A valid correction reason (at least 10 characters) is required');
+      const amended={
+        full_name:textOf(b.full_name??current.full_name,160),
+        phone:textOf(b.phone??current.phone,40),
+        relationship:textOf(b.relationship??current.relationship,100),
+        address:textOf(b.address??current.address,1000)||null,
+        occupation:textOf(b.occupation??current.occupation,120)||null,
+        photo_url:b.photo_base64?await savePrivateImage(env,device.org_id,imei,'guarantor-photo-amendment',b.photo_base64):current.photo_url,
+        id_front_url:b.id_front_base64?await savePrivateImage(env,device.org_id,imei,'guarantor-id-front-amendment',b.id_front_base64):current.id_front_url,
+      };
+      if(!amended.full_name||!amended.phone||!amended.relationship)return jsonError(json,'Guarantor name, contact and relationship are required');
+      const previous={full_name:current.full_name,phone:current.phone,relationship:current.relationship,address:current.address,occupation:current.occupation,photo_url:current.photo_url,id_front_url:current.id_front_url};
+      const amendmentId=crypto.randomUUID(),guarantorAuthId=crypto.randomUUID(),deviceAuthId=crypto.randomUUID();
+      await ensureKycAmendmentsTable(env);
+      const deviceColumn=current.slot===1?'guarantor1':'guarantor2';
+      await env.DB.batch([
+        env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(amendmentId,'guarantor',String(guarantorId),device.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
+        env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'guarantors',?,?,datetime('now','+5 minutes'))").bind(guarantorAuthId,String(guarantorId),device.org_id),
+        env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'devices',?,?,datetime('now','+5 minutes'))").bind(deviceAuthId,imei,device.org_id),
+        env.DB.prepare('UPDATE guarantors SET full_name=?,phone=?,relationship=?,address=?,occupation=?,photo_url=?,id_front_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND org_id=?').bind(amended.full_name,amended.phone,amended.relationship,amended.address,amended.occupation,amended.photo_url,amended.id_front_url,guarantorId,device.org_id),
+        env.DB.prepare('UPDATE devices SET '+deviceColumn+'_name=?,'+deviceColumn+'_phone=? WHERE imei=? AND org_id=?').bind(amended.full_name,amended.phone,imei,device.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('guarantor',?,'guarantor_kyc_amended',?,?)").bind(String(guarantorId),JSON.stringify({amendment_id:amendmentId,reason,amended_by:admin.email,device_imei:imei}),device.org_id),
+      ]);
+      return json({success:true,amendment_id:amendmentId,kyc_status:'amended_pending_review'});
+    }
+
     const verifyCustomerKycMatch = path.match(/^\/api\/customers\/([^/]+)\/verify-kyc$/);
     if (verifyCustomerKycMatch && method === 'POST') {
       const imei=decodeURIComponent(verifyCustomerKycMatch[1]),device=await scopedDevice(env,admin,imei);
