@@ -378,7 +378,11 @@ export async function handleAdminCrudRoute(request, env, json) {
       }
       const values = [kycLocked ? existing.name : textOf(body.name,160),kycLocked ? existing.phone : textOf(body.phone,40),kycLocked ? existing.region : textOf(body.region,120),media.photo_url,kycLocked ? existing.address : textOf(body.address,1000),kycLocked ? existing.nin : textOf(body.nin,32).toUpperCase(),media.id_front_url,media.id_back_url,kycLocked ? existing.occupation : textOf(body.occupation,120),kycLocked ? 1 : 0,email,orgId];
       if (existing) {
-        await env.DB.prepare(`UPDATE resellers SET name=?,phone=?,region=?,photo_url=?,address=?,nin=?,id_front_url=?,id_back_url=?,occupation=?,nin_verified=?,updated_at=CURRENT_TIMESTAMP WHERE email=? AND org_id=?`).bind(...values).run();
+        if (kycLocked) {
+          await env.DB.prepare('UPDATE resellers SET photo_url=?,updated_at=CURRENT_TIMESTAMP WHERE email=? AND org_id=?').bind(media.photo_url,email,orgId).run();
+        } else {
+          await env.DB.prepare(`UPDATE resellers SET name=?,phone=?,region=?,photo_url=?,address=?,nin=?,id_front_url=?,id_back_url=?,occupation=?,nin_verified=?,updated_at=CURRENT_TIMESTAMP WHERE email=? AND org_id=?`).bind(...values).run();
+        }
       } else {
         await env.DB.prepare(`INSERT INTO resellers(name,phone,region,photo_url,address,nin,id_front_url,id_back_url,occupation,nin_verified,email,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).bind(...values).run();
       }
