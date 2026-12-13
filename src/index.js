@@ -450,11 +450,21 @@ export default {
       }
 
 
+
+      if (path === '/api/device/schedule-history' && request.method === 'GET') {
+        const device=await authenticateDpcByToken(request,env);
+        if(!device)return json({error:'Device authentication failed'},401);
+        const [schedules,requests]=await Promise.all([
+          env.DB.prepare('SELECT * FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number').bind(device.imei,device.org_id).all(),
+          (async()=>{await ensureRepaymentChangeRequestsTable(env);return env.DB.prepare('SELECT * FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 50').bind(device.imei,device.org_id).all();})()
+        ]);
+        return json({schedules:schedules.results||[],repayment_change_requests:requests.results||[]});
+      }
       if (path === '/api/device/repayment-change-requests' && request.method === 'GET') {
         await ensureRepaymentChangeRequestsTable(env);
         const device=await authenticateDpcByToken(request,env);
         if(!device)return json({error:'Device authentication failed'},401);
-        const rows=await env.DB.prepare('SELECT id,requested_frequency,requested_installment_count,requested_first_due_date,outstanding_balance_ugx,reason,status,decision_reason,reviewed_at,created_at,updated_at,approved_schedule_json FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 20').bind(device.imei,device.org_id).all();
+        const rows=await env.DB.prepare('SELECT id,requested_frequency,requested_installment_count,requested_first_due_date,outstanding_balance_ugx,reason,status,decision_reason,reviewed_at,created_at,updated_at,schedule_snapshot_json,approved_schedule_json FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 20').bind(device.imei,device.org_id).all();
         return json({requests:rows.results||[]});
       }
       if (path === '/api/device/repayment-change-requests' && request.method === 'POST') {
@@ -758,8 +768,8 @@ export default {
         const rows = await env.DB.prepare(`
           SELECT d.*,
             COALESCE(SUM(CASE WHEN s.status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_count,
-            COUNT(s.id) AS total_count,
-            COALESCE(SUM(CASE WHEN s.status != 'paid'
+            COUNT(CASE WHEN s.status <> 'superseded' THEN s.id END) AS total_count,
+            COALESCE(SUM(CASE WHEN s.status NOT IN ('paid','superseded')
               THEN s.amount_due_ugx - COALESCE(s.amount_paid_ugx, 0) ELSE 0 END), 0) AS balance_ugx,
             MIN(CASE WHEN s.status IN ('pending', 'overdue') THEN s.due_date END) AS next_due_date
           FROM devices d
@@ -914,7 +924,7 @@ export default {
         const schedules = await env.DB.prepare(
           `SELECT s.installment_number, s.due_date, s.amount_due_ugx, s.amount_paid_ugx, s.status,
            (SELECT grace_period_days FROM payment_plans p WHERE p.id = s.plan_id AND p.org_id = s.org_id) AS grace_days
-           FROM schedules s WHERE s.device_imei = ? AND s.org_id = ? ORDER BY s.installment_number`
+           FROM schedules s WHERE s.device_imei = ? AND s.org_id = ? AND s.status <> 'superseded' ORDER BY s.installment_number`
         ).bind(imei, device.org_id).all();
         const scheduleRows = schedules.results || [];
         const outstandingBalance = scheduleRows.reduce((sum, row) =>
