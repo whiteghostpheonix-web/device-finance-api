@@ -296,10 +296,11 @@ export async function handleAdminCrudRoute(request, env, json) {
       };
       const amended={name:textOf(b.name??current.name,160),phone:textOf(b.phone??current.phone,40),address:textOf(b.address??current.address,1000),nin,occupation:textOf(b.occupation??current.occupation,120),...media};
       if(!amended.name)return jsonError(json,'Retailer name is required');
-      const keys=['name','phone','address','nin','occupation','id_front_url','id_back_url','nin_verified'],previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID();
+      const keys=['name','phone','address','nin','occupation','id_front_url','id_back_url','nin_verified'],previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID(),authId=crypto.randomUUID();
       await ensureKycAmendmentsTable(env);
       await env.DB.batch([
         env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(id,'retailer',email,current.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
+        env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'resellers',?,?,datetime('now','+5 minutes'))").bind(authId,email,current.org_id),
         env.DB.prepare('UPDATE resellers SET name=?,phone=?,address=?,nin=?,occupation=?,id_front_url=?,id_back_url=?,nin_verified=0,updated_at=CURRENT_TIMESTAMP WHERE lower(email)=? AND org_id=?').bind(amended.name,amended.phone,amended.address,amended.nin,amended.occupation,amended.id_front_url,amended.id_back_url,email,current.org_id),
         env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('retailer',?,'retailer_kyc_amended',?,?)").bind(email,JSON.stringify({amendment_id:id,reason,amended_by:admin.email}),current.org_id),
       ]);
