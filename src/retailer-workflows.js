@@ -367,7 +367,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
    await env.DB.prepare(`INSERT INTO retailer_device_plan_rates(retailer_email,catalog_device_id,plan_id,rate_percent,active,updated_by,org_id) VALUES(?,?,?,?,1,?,?) ON CONFLICT(retailer_email,catalog_device_id,plan_id) DO UPDATE SET rate_percent=excluded.rate_percent,active=1,updated_by=excluded.updated_by,org_id=excluded.org_id,updated_at=CURRENT_TIMESTAMP`).bind(email,deviceId,planId,rate,admin.email,retailer.org_id).run();return reply({ok:true},200,origin);
   }
   if(path==='/api/admin/retailer/applications'&&method==='GET'){
-   const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,
+   const q=await env.DB.prepare(`SELECT a.*,p.plan_name,p.has_deposit,p.deposit_amount,p.deposit_due_days,d.enrollment_status,d.payment_code,d.enrollment_expires_at,
      COALESCE((SELECT s.amount_paid_ugx FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1),0) AS first_paid_ugx,
      (SELECT s.due_date FROM schedules s WHERE s.device_imei=d.imei AND s.org_id=a.org_id ORDER BY s.installment_number LIMIT 1) AS first_due_date
      FROM retailer_applications a LEFT JOIN payment_plans p ON p.id=a.plan_id AND p.org_id=a.org_id
