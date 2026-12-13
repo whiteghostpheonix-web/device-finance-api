@@ -31,6 +31,13 @@ function json(data, status = 200) {
   return Response.json(data, { status, headers: corsHeaders });
 }
 
+async function ensureNotificationTokenColumns(env) {
+  for (const table of ['admins','resellers']) {
+    const cols=await env.DB.prepare('PRAGMA table_info('+table+')').all();
+    if(!(cols.results||[]).some(col=>col.name==='fcm_token'))await env.DB.prepare('ALTER TABLE '+table+' ADD COLUMN fcm_token TEXT').run();
+  }
+}
+
 async function ensureRetailerApplicationEvents(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS retailer_application_events (id TEXT PRIMARY KEY, application_id TEXT NOT NULL, status TEXT NOT NULL, actor_type TEXT NOT NULL, actor_id TEXT, action TEXT NOT NULL, details_json TEXT, org_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
 }
@@ -409,6 +416,18 @@ export default {
         await ensureAdminTables(env);
         requestAdmin = await getRequestAdmin(request, env);
         if (!requestAdmin) return json({ error: 'Unauthorized' }, 401);
+      }
+
+      if (path === '/api/admin/push-token' && request.method === 'POST') {
+        await ensureNotificationTokenColumns(env);
+        const body=await request.json().catch(()=>null);
+        const token=String(body?.fcm_token||'').trim();
+        if(token.length<40||token.length>4096)return json({error:'A valid Firebase device token is required'},400);
+        const result=requestAdmin.role==='SUPER_ADMIN'
+          ? await env.DB.prepare('UPDATE admins SET fcm_token=? WHERE lower(email)=lower(?)').bind(token,requestAdmin.email).run()
+          : await env.DB.prepare('UPDATE admins SET fcm_token=? WHERE lower(email)=lower(?) AND org_id=?').bind(token,requestAdmin.email,requestAdmin.org_id).run();
+        if(!result.meta?.changes)return json({error:'Admin account not found'},404);
+        return json({ok:true,push_registered:true});
       }
 
       const retailerResponse = await handleRetailerWorkflowRoute(request, env);
