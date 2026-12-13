@@ -65,7 +65,7 @@ async function retailerSession(req, env) {
 }
 async function sendRetailerOtp(env,email,otp) {
   if(!env.RESEND_API_KEY) throw new Error('Email service is not configured');
-  const res=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:'Signal <onboarding@resend.dev>',to:email,subject:'Your Signal retailer sign-in code',html:`<h2>Signal Retailer Portal</h2><p>Your sign-in code is:</p><h1 style="font-family:monospace;letter-spacing:8px">${otp}</h1><p>This code expires in ${OTP_MINUTES} minutes.</p>`,text:`Your Signal retailer sign-in code is ${otp}. It expires in ${OTP_MINUTES} minutes.`})});
+  const res=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:env.RESEND_FROM||'Signal <onboarding@resend.dev>',to:email,subject:'Your Signal retailer sign-in code',html:`<h2>Signal Retailer Portal</h2><p>Your sign-in code is:</p><h1 style="font-family:monospace;letter-spacing:8px">${otp}</h1><p>This code expires in ${OTP_MINUTES} minutes.</p>`,text:`Your Signal retailer sign-in code is ${otp}. It expires in ${OTP_MINUTES} minutes.`})});
   if(!res.ok){console.error('Retailer OTP delivery failed',res.status);throw new Error('Email provider rejected the sign-in email');}
 }
 async function saveMedia(env, appId, data, key) {
