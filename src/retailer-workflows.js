@@ -54,7 +54,7 @@ async function ensureSchema(env) {
   }
   for (const table of ['resellers','admins']) {
     const cols = await env.DB.prepare('PRAGMA table_info(' + table + ')').all();
-    if (!(cols.results || []).some(col => col.name === 'fcm_token')) await env.DB.prepare('ALTER TABLE ' + table + ' ADD COLUMN fcm_token TEXT').run();
+    if (!(cols.results || []).some(col => col.name === 'fcm_token')) { try { await env.DB.prepare('ALTER TABLE ' + table + ' ADD COLUMN fcm_token TEXT').run(); } catch (error) { if (!String(error?.message||error).toLowerCase().includes('duplicate column')) throw error; } }
   }
   await env.DB.prepare(`UPDATE retailer_sessions SET org_id=(SELECT r.org_id FROM resellers r WHERE lower(r.email)=retailer_sessions.retailer_email LIMIT 1) WHERE org_id IS NULL`).run();
   await env.DB.prepare(`UPDATE retailer_otp_challenges SET org_id=(SELECT r.org_id FROM resellers r WHERE lower(r.email)=retailer_otp_challenges.retailer_email LIMIT 1) WHERE org_id IS NULL`).run();
