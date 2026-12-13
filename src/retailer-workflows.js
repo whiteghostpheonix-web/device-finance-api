@@ -174,6 +174,7 @@ async function requestApplicationDeposit(env,application,origin) {
   const providerId=providerResult?.transaction_id||providerResult?.id||null;
   await env.DB.prepare("UPDATE transactions SET provider_tx_id=?,provider_payload=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(providerId?String(providerId):null,JSON.stringify(providerResult||{}),txn.id).run();
   await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),application.retailer_email,'deposit_request_pending','ROHOPay has sent the initial deposit PIN prompt to the customer phone ending '+phone.slice(-4)+'. Awaiting signed payment confirmation.',application.org_id).run();
+  await notifyRetailer(env,application.retailer_email,application.org_id,'deposit_request_pending','The initial deposit PIN prompt was sent to the customer phone ending '+phone.slice(-4)+'.');
   await recordApplicationEvent(env,application.id,application.org_id,'deposit_pending','system','ROHOPay','initial_deposit_prompted',{amount_ugx:amount,reference:merchantRef});
   return {required:true,status:'pending',reference:merchantRef,phone_last4:phone.slice(-4),provider_status:providerResult?.status||'pending'};
  } catch(error) {
@@ -238,6 +239,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     await env.DB.prepare("UPDATE devices SET enrollment_token_hash=?,enrollment_expires_at=?,enrollment_status='pending' WHERE imei=? AND org_id=? AND enrollment_status<>'enrolled'").bind(tokenHash,expires,d.imei,orgId).run();
     await recordApplicationEvent(env,id,orgId,'provisioning','retailer',email,'retailer_started_provisioning',{device_imei:d.imei});
     await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),email,'provisioning_started','You started DPC provisioning for device '+d.imei+'. Complete enrollment within 24 hours.',orgId).run();
+    await notifyRetailer(env,email,orgId,'provisioning_started','DPC provisioning started for device '+d.imei+'. Complete enrollment within 24 hours.');
     return reply({ok:true,device_imei:d.imei,payment_code:device.payment_code,enrollment_token:token,enrollment_expires_at:expires},200,origin);
    }
 
@@ -297,6 +299,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     for(const [key,value,target] of mediaFields){const stored=await saveMedia(env,id,value,key);if(stored)target[key]=stored;}
     await env.DB.prepare(`INSERT INTO retailer_applications(id,retailer_email,customer_json,guarantors_json,device_json,catalog_device_id,plan_id,selling_price_ugx,commission_rate_percent,estimated_commission_ugx,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).bind(id,email,JSON.stringify(customer),JSON.stringify(guarantors),JSON.stringify(dev),deviceId,planId,catalog.selling_price_ugx,ratePercent,commission,orgId).run();
     await recordApplicationEvent(env,id,orgId,'submitted','retailer',email,'application_submitted',{plan_id:planId,device_imei:imei,selling_price_ugx:catalog.selling_price_ugx});
+    await notifyAdmins(env,orgId,'new_retailer_application','A retailer submitted a customer application for device '+imei+'.');
     await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),email,'application_submitted',`Customer application ${id} has been submitted for admin review.`,orgId).run();
     return reply({ok:true,id,commission:{rate_percent:ratePercent,commission_amount_ugx:commission}},201,origin);
    }
@@ -385,6 +388,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(!changed.meta?.changes)bad('Application decision was already recorded',409);
     await recordApplicationEvent(env,id,a.org_id,'rejected','admin',admin.email,'application_rejected',{reason});
     await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'application_rejected','Your customer application '+id+' was rejected. Reason: '+reason,a.org_id).run();
+    await notifyRetailer(env,a.retailer_email,a.org_id,'application_rejected','Your customer application '+id+' was rejected. Reason: '+reason);
     return reply({ok:true,status:'rejected'},200,origin);
    }
    const plan=await env.DB.prepare('SELECT has_deposit,deposit_amount FROM payment_plans WHERE id=? AND org_id=?').bind(a.plan_id,a.org_id).first();
@@ -395,6 +399,8 @@ export async function handleRetailerWorkflowRoute(request,env) {
     if(!changed.meta?.changes)bad('Application decision was already recorded',409);
     await recordApplicationEvent(env,id,a.org_id,'approved','admin',admin.email,'application_approved',{});
     await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),a.retailer_email,'application_approved','Your customer application '+id+' has been approved. The initial deposit request will be sent to the customer phone if the selected plan requires one.',a.org_id).run();
+    await notifyRetailer(env,a.retailer_email,a.org_id,'application_approved','Your customer application '+id+' was approved.');
+    await notifyAdmins(env,a.org_id,'application_approved','Application '+id+' was approved and device preparation is starting.');
    }
    const internalUrl=new URL('/api/admin/retailer/applications/'+encodeURIComponent(id)+'/register',url.origin);
    const internalHeaders=new Headers(request.headers);internalHeaders.set('Content-Type','application/json');
