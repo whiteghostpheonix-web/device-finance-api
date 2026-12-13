@@ -1,5 +1,6 @@
 import { getRequestAdmin } from './admin-auth.js';
 import { collectPayment } from './rohopay.js';
+import { sendFcm } from './fcm.js';
 
 const ORIGINS = new Set([
   'https://retailers-dashboard.whiteghostpheonix.workers.dev',
@@ -23,7 +24,7 @@ async function otpHash(env, email, otp) {
 }
 function reply(data, status, origin) {
   const allow = ORIGINS.has(origin) ? origin : 'https://retailers-dashboard.whiteghostpheonix.workers.dev';
-  return Response.json(data, {status, headers:{'Access-Control-Allow-Origin':allow,'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization','Access-Control-Max-Age':'86400','Cache-Control':'no-store','Vary':'Origin'}});
+  return Response.json(data, {status, headers:{'Access-Control-Allow-Origin':allow,'Access-Control-Allow-Methods':'GET, POST, PUT, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization','Access-Control-Max-Age':'86400','Cache-Control':'no-store','Vary':'Origin'}});
 }
 function bad(message, status=400) { const e=new Error(message); e.status=status; throw e; }
 async function body(req) { try { return await req.json(); } catch { bad('Request body must be valid JSON'); } }
@@ -51,6 +52,10 @@ async function ensureSchema(env) {
     const cols = await env.DB.prepare('PRAGMA table_info(' + table + ')').all();
     if (!(cols.results || []).some(c => c.name === 'org_id')) await env.DB.prepare('ALTER TABLE ' + table + ' ADD COLUMN org_id TEXT').run();
   }
+  for (const table of ['resellers','admins']) {
+    const cols = await env.DB.prepare('PRAGMA table_info(' + table + ')').all();
+    if (!(cols.results || []).some(col => col.name === 'fcm_token')) await env.DB.prepare('ALTER TABLE ' + table + ' ADD COLUMN fcm_token TEXT').run();
+  }
   await env.DB.prepare(`UPDATE retailer_sessions SET org_id=(SELECT r.org_id FROM resellers r WHERE lower(r.email)=retailer_sessions.retailer_email LIMIT 1) WHERE org_id IS NULL`).run();
   await env.DB.prepare(`UPDATE retailer_otp_challenges SET org_id=(SELECT r.org_id FROM resellers r WHERE lower(r.email)=retailer_otp_challenges.retailer_email LIMIT 1) WHERE org_id IS NULL`).run();
   for (const table of ['retailer_catalog_devices','retailer_catalog_device_plans','retailer_device_plan_rates','retailer_applications','retailer_device_commissions','retailer_withdrawals','retailer_notifications']) {
@@ -72,6 +77,18 @@ async function applicationHistoryMap(env,rows,isSuperAdmin,orgId) {
  const map={};for(const event of q.results||[]){(map[event.application_id] ||= []).push(event);}return map;
 }
 
+async function notifyRetailer(env,email,orgId,kind,message) {
+ try {
+  const row=await env.DB.prepare('SELECT fcm_token FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
+  if(row?.fcm_token)await sendFcm(env,row.fcm_token,{type:'retailer_notification',kind,title:kind,body:message,screen:'notifications'});
+ } catch(error) { console.error('Retailer FCM notification failed',{email,kind,message:error?.message}); }
+}
+async function notifyAdmins(env,orgId,kind,message) {
+ try {
+  const q=await env.DB.prepare("SELECT fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN') AND fcm_token IS NOT NULL").bind(orgId).all();
+  await Promise.all((q.results||[]).map(row=>sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'retailer-applications'}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}))));
+ } catch(error) { console.error('Admin notification lookup failed',{kind,message:error?.message}); }
+}
 async function retailerSession(req, env) {
   const h=req.headers.get('Authorization')||''; if(!h.startsWith('Bearer ')) return null;
   const token=h.slice(7).trim(); if(!/^[a-f0-9]{64}$/.test(token)) return null;
@@ -224,6 +241,13 @@ export async function handleRetailerWorkflowRoute(request,env) {
     return reply({ok:true,device_imei:d.imei,payment_code:device.payment_code,enrollment_token:token,enrollment_expires_at:expires},200,origin);
    }
 
+   if(path==='/api/retailer/push-token'&&method==='POST'){
+    const b=await body(request),token=cleanText(b.fcm_token,4096);
+    if(token.length<40)bad('A valid Firebase device token is required');
+    const result=await env.DB.prepare('UPDATE resellers SET fcm_token=?,updated_at=CURRENT_TIMESTAMP WHERE lower(email)=? AND org_id=?').bind(token,email,orgId).run();
+    if(!result.meta?.changes)bad('Retailer account not found',404);
+    return reply({ok:true,push_registered:true},200,origin);
+   }
    if(path==='/api/retailer/profile'&&method==='GET'){
     const row=await env.DB.prepare('SELECT email,name,phone,region,photo_url,nin,nin_verified,id_front_url,id_back_url,org_id FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
     if(!row)return reply({error:'Retailer profile not found'},404,origin);
