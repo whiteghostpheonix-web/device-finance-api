@@ -54,6 +54,8 @@ async function hydrateMedia(env, row, fields) {
 async function ensureKycAmendmentsTable(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS kyc_amendments (id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, org_id TEXT NOT NULL, reason TEXT NOT NULL, previous_json TEXT NOT NULL, amended_json TEXT NOT NULL, amended_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_kyc_amendments_entity ON kyc_amendments(entity_type,entity_id,created_at)').run();
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS kyc_amendment_authorizations (id TEXT PRIMARY KEY,table_name TEXT NOT NULL,entity_id TEXT NOT NULL,org_id TEXT NOT NULL,expires_at TEXT NOT NULL,used_at TEXT)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_kyc_amendment_authorizations_lookup ON kyc_amendment_authorizations(table_name,entity_id,org_id,used_at,expires_at)').run();
 }
 
 async function scopedDevice(env, admin, imei) {
@@ -145,11 +147,13 @@ export async function handleAdminCrudRoute(request, env, json) {
       const amended={full_name:textOf(b.full_name??current.full_name,160),phone:textOf(b.phone??current.phone,40)||null,nin,dob:textOf(b.dob??current.dob,20)||null,address:textOf(b.address??current.address,1000)||null,occupation:textOf(b.occupation??current.occupation,120)||null,monthly_income:income,...media};
       if(!amended.full_name)return jsonError(json,'Customer full name is required');
       const keys=['full_name','phone','nin','dob','address','occupation','monthly_income','photo_url','photo_with_reseller_url','device_photo_url','id_front_url','id_back_url'];
-      const previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID();
+      const previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID(),customerAuthId=crypto.randomUUID(),deviceAuthId=crypto.randomUUID();
       await ensureKycAmendmentsTable(env);
       await env.DB.batch([
         env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(id,'customer',imei,device.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
-        env.DB.prepare("UPDATE customers SET full_name=?,phone=?,nin=?,dob=?,address=?,occupation=?,monthly_income=?,photo_url=?,photo_with_reseller_url=?,device_photo_url=?,id_front_url=?,id_back_url=?,nin_verified=0,kyc_status='amended_pending_review',updated_at=CURRENT_TIMESTAMP WHERE imei=? AND org_id=?").bind(amended.full_name,amended.phone,amended.nin,amended.dob,amended.address,amended.occupation,amended.monthly_income,amended.photo_url,amended.photo_with_reseller_url,amended.device_photo_url,amended.id_front_url,amended.id_back_url,imei,device.org_id),
+        env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'customers',?,?,datetime('now','+5 minutes'))").bind(customerAuthId,imei,device.org_id),
+        env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'devices',?,?,datetime('now','+5 minutes'))").bind(deviceAuthId,imei,device.org_id),
+        env.DB.prepare("UPDATE customers SET full_name=?,phone=?,nin=?,dob=?,address=?,occupation=?,monthly_income=?,photo_url=?,photo_with_reseller_url=?,device_photo_url=?,id_front_url=?,id_back_url=?,nin_verified=0,kyc_status='amended_pending_review',updated_at=CURRENT_TIMESTAMP WHERE id=? AND org_id=?").bind(amended.full_name,amended.phone,amended.nin,amended.dob,amended.address,amended.occupation,amended.monthly_income,amended.photo_url,amended.photo_with_reseller_url,amended.device_photo_url,amended.id_front_url,amended.id_back_url,current.id,device.org_id),
         env.DB.prepare('UPDATE devices SET customer_name=?,customer_phone=?,nin=? WHERE imei=? AND org_id=?').bind(amended.full_name,amended.phone,amended.nin,imei,device.org_id),
         env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('customer',?,'customer_kyc_amended',?,?)").bind(imei,JSON.stringify({amendment_id:id,reason,amended_by:admin.email}),device.org_id),
       ]);
