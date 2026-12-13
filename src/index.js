@@ -38,6 +38,23 @@ async function ensureNotificationTokenColumns(env) {
   }
 }
 
+async function ensureRepaymentChangeRequestsTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS repayment_change_requests (id TEXT PRIMARY KEY, device_imei TEXT NOT NULL, org_id TEXT NOT NULL, requested_by TEXT NOT NULL, reason TEXT NOT NULL, requested_frequency TEXT NOT NULL, requested_installment_count INTEGER NOT NULL, requested_first_due_date TEXT NOT NULL, outstanding_balance_ugx INTEGER NOT NULL, schedule_snapshot_json TEXT NOT NULL, approved_schedule_json TEXT, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','applying','approved','rejected')), decision_reason TEXT, reviewed_by TEXT, reviewed_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_repayment_change_device ON repayment_change_requests(device_imei,status,created_at)').run();
+}
+function addMonthsUtc(dateString, months) {
+  const date=new Date(dateString+'T00:00:00.000Z'),day=date.getUTCDate();
+  date.setUTCDate(1);date.setUTCMonth(date.getUTCMonth()+months);
+  const last=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();
+  date.setUTCDate(Math.min(day,last));return date.toISOString().slice(0,10);
+}
+function repaymentDueDate(firstDate,frequency,index) {
+  if(frequency==='monthly')return addMonthsUtc(firstDate,index);
+  const date=new Date(firstDate+'T00:00:00.000Z');
+  date.setUTCDate(date.getUTCDate()+index*(frequency==='weekly'?7:1));
+  return date.toISOString().slice(0,10);
+}
+
 async function ensureRetailerApplicationEvents(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS retailer_application_events (id TEXT PRIMARY KEY, application_id TEXT NOT NULL, status TEXT NOT NULL, actor_type TEXT NOT NULL, actor_id TEXT, action TEXT NOT NULL, details_json TEXT, org_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
 }
@@ -430,6 +447,115 @@ export default {
           : await env.DB.prepare('UPDATE admins SET fcm_token=? WHERE lower(email)=lower(?) AND org_id=?').bind(token,requestAdmin.email,requestAdmin.org_id).run();
         if(!result.meta?.changes)return json({error:'Admin account not found'},404);
         return json({ok:true,push_registered:true});
+      }
+
+
+      if (path === '/api/device/repayment-change-requests' && request.method === 'GET') {
+        await ensureRepaymentChangeRequestsTable(env);
+        const device=await authenticateDpcByToken(request,env);
+        if(!device)return json({error:'Device authentication failed'},401);
+        const rows=await env.DB.prepare('SELECT id,requested_frequency,requested_installment_count,requested_first_due_date,outstanding_balance_ugx,reason,status,decision_reason,reviewed_at,created_at,updated_at,approved_schedule_json FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 20').bind(device.imei,device.org_id).all();
+        return json({requests:rows.results||[]});
+      }
+      if (path === '/api/device/repayment-change-requests' && request.method === 'POST') {
+        await ensureRepaymentChangeRequestsTable(env);
+        const body=await request.json().catch(()=>null);
+        if(!body||typeof body!=='object')return json({error:'A valid repayment-change request is required'},400);
+        const requestedImei=String(body.imei||'').trim();
+        const device=requestedImei?await authenticateDpc(request,env,requestedImei):await authenticateDpcByToken(request,env);
+        if(!device)return json({error:'Device authentication failed'},401);
+        const frequency=String(body.frequency||'').toLowerCase();
+        const count=Number(body.installment_count);
+        const firstDate=String(body.first_due_date||'').trim();
+        const reason=String(body.reason||'').trim().slice(0,1000);
+        if(!['daily','weekly','monthly'].includes(frequency))return json({error:'Choose daily, weekly or monthly repayment frequency'},400);
+        if(!Number.isInteger(count)||count<1||count>120)return json({error:'Installment count must be between 1 and 120'},400);
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(firstDate)||Number.isNaN(Date.parse(firstDate+'T00:00:00Z'))||new Date(firstDate+'T00:00:00Z').toISOString().slice(0,10)!==firstDate||firstDate<new Date().toISOString().slice(0,10))return json({error:'Choose a valid future first due date'},400);
+        if(reason.length<10)return json({error:'Explain why the repayment schedule needs to change (at least 10 characters)'},400);
+        const pendingPayment=await env.DB.prepare("SELECT id FROM transactions WHERE device_imei=? AND org_id=? AND status IN ('pending','processing') LIMIT 1").bind(device.imei,device.org_id).first();
+        if(pendingPayment)return json({error:'A payment is awaiting provider confirmation. Wait for that result before requesting a schedule change.'},409);
+        const existing=await env.DB.prepare("SELECT id FROM repayment_change_requests WHERE device_imei=? AND org_id=? AND status IN ('pending','applying') LIMIT 1").bind(device.imei,device.org_id).first();
+        if(existing)return json({error:'A repayment-change request is already awaiting admin review'},409);
+        const schedules=await env.DB.prepare("SELECT id,plan_id,installment_number,due_date,amount_due_ugx,amount_paid_ugx,status FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND amount_due_ugx>amount_paid_ugx ORDER BY installment_number").bind(device.imei,device.org_id).all();
+        const current=schedules.results||[];
+        const outstanding=current.reduce((sum,row)=>sum+Math.max(0,Math.round(Number(row.amount_due_ugx||0)-Number(row.amount_paid_ugx||0))),0);
+        if(outstanding<=0)return json({error:'There is no outstanding balance to reschedule'},409);
+        if(count>outstanding)return json({error:'Installment count is too high for the remaining balance'},400);
+        const id=crypto.randomUUID(),snapshot=JSON.stringify(current);
+        await env.DB.prepare("INSERT INTO repayment_change_requests(id,device_imei,org_id,requested_by,reason,requested_frequency,requested_installment_count,requested_first_due_date,outstanding_balance_ugx,schedule_snapshot_json,status) VALUES(?,?,?,?,?,?,?,?,?,?,'pending')").bind(id,device.imei,device.org_id,device.imei,reason,frequency,count,firstDate,outstanding,snapshot).run();
+        try {
+          const link=await env.DB.prepare('SELECT application_id,retailer_email,org_id FROM retailer_device_commissions WHERE device_imei=? AND org_id=?').bind(device.imei,device.org_id).first();
+          if(link){
+            await ensureRetailerApplicationEvents(env);
+            await env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),link.application_id,'schedule_change_requested','customer',device.imei,'repayment_change_requested',JSON.stringify({request_id:id,outstanding_balance_ugx:outstanding}),device.org_id).run();
+            await notifyRetailer(env,link.retailer_email,device.org_id,'schedule_change_requested','Customer requested a repayment schedule change for device '+device.imei+'.');
+          }
+          await notifyAdmins(env,device.org_id,'schedule_change_requested','Customer requested a repayment schedule change for device '+device.imei+'.');
+        } catch(error) { console.error('Repayment-change notification failed',{id,message:error?.message}); }
+        await env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('repayment_change_request',?,'requested',?,?)").bind(id,JSON.stringify({device_imei:device.imei,frequency,count,first_due_date:firstDate,outstanding_balance_ugx:outstanding}),device.org_id).run();
+        return json({ok:true,request_id:id,status:'pending',outstanding_balance_ugx:outstanding},201);
+      }
+      if (path === '/api/admin/repayment-change-requests' && request.method === 'GET') {
+        await ensureRepaymentChangeRequestsTable(env);
+        const rows=await env.DB.prepare(\`SELECT r.*,d.customer_name,d.customer_phone,c.full_name AS kyc_customer_name,rc.retailer_email
+          FROM repayment_change_requests r
+          LEFT JOIN devices d ON d.imei=r.device_imei AND d.org_id=r.org_id
+          LEFT JOIN customers c ON c.imei=r.device_imei AND c.org_id=r.org_id
+          LEFT JOIN retailer_device_commissions rc ON rc.device_imei=r.device_imei AND rc.org_id=r.org_id
+          WHERE (?=1 OR r.org_id=?) ORDER BY r.created_at DESC LIMIT 200\`).bind(requestAdmin?.role==='SUPER_ADMIN'?1:0,requestAdmin?.org_id||null).all();
+        return json({requests:rows.results||[]});
+      }
+      const repaymentDecision=path.match(/^\/api\/admin\/repayment-change-requests\/([^/]+)\/decision$/);
+      if(repaymentDecision&&request.method==='POST'){
+        await ensureRepaymentChangeRequestsTable(env);
+        if(!requestAdmin)return json({error:'Unauthorized'},401);
+        const id=decodeURIComponent(repaymentDecision[1]),body=await request.json().catch(()=>null);
+        const choice=String(body?.decision||'').toLowerCase(),reason=String(body?.reason||'').trim().slice(0,1000);
+        if(!['approve','reject'].includes(choice))return json({error:'Decision must be approve or reject'},400);
+        if(choice==='reject'&&reason.length<5)return json({error:'A rejection reason is required'},400);
+        const row=await env.DB.prepare('SELECT * FROM repayment_change_requests WHERE id=? AND (?=1 OR org_id=?)').bind(id,requestAdmin.role==='SUPER_ADMIN'?1:0,requestAdmin.org_id).first();
+        if(!row)return json({error:'Repayment-change request not found'},404);
+        if(row.status!=='pending')return json({error:'This repayment-change request is no longer pending'},409);
+        if(choice==='reject'){
+          const changed=await env.DB.prepare("UPDATE repayment_change_requests SET status='rejected',decision_reason=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(reason,requestAdmin.email,id).run();
+          if(!changed.meta?.changes)return json({error:'Request was already reviewed'},409);
+          await env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('repayment_change_request',?,'rejected',?,?)").bind(id,JSON.stringify({reason,reviewed_by:requestAdmin.email}),row.org_id).run();
+          const link=await env.DB.prepare('SELECT application_id,retailer_email FROM retailer_device_commissions WHERE device_imei=? AND org_id=?').bind(row.device_imei,row.org_id).first();
+          if(link){await ensureRetailerApplicationEvents(env);await env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),link.application_id,'schedule_change_rejected','admin',requestAdmin.email,'repayment_change_rejected',JSON.stringify({request_id:id,reason}),row.org_id).run();await notifyRetailer(env,link.retailer_email,row.org_id,'schedule_change_rejected','The customer repayment-change request was rejected. Reason: '+reason);}
+          await notifyAdmins(env,row.org_id,'schedule_change_rejected','Repayment-change request '+id+' was rejected.');
+          return json({ok:true,status:'rejected'});
+        }
+        const pendingPayment=await env.DB.prepare("SELECT id FROM transactions WHERE device_imei=? AND org_id=? AND status IN ('pending','processing') LIMIT 1").bind(row.device_imei,row.org_id).first();
+        if(pendingPayment)return json({error:'A payment is awaiting provider confirmation. Wait before approving a schedule change.'},409);
+        const schedules=await env.DB.prepare("SELECT id,plan_id,installment_number,due_date,amount_due_ugx,amount_paid_ugx,status FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND amount_due_ugx>amount_paid_ugx ORDER BY installment_number").bind(row.device_imei,row.org_id).all();
+        const current=schedules.results||[];
+        const outstanding=current.reduce((sum,item)=>sum+Math.max(0,Math.round(Number(item.amount_due_ugx||0)-Number(item.amount_paid_ugx||0))),0);
+        if(outstanding<=0)return json({error:'The outstanding balance is already paid; no schedule change is needed'},409);
+        if(Number(row.requested_installment_count)>outstanding)return json({error:'Requested installment count exceeds the remaining whole-UGX balance'},409);
+        const maxRow=await env.DB.prepare('SELECT COALESCE(MAX(installment_number),0) AS max_no FROM schedules WHERE device_imei=? AND org_id=?').bind(row.device_imei,row.org_id).first();
+        const firstNo=Number(maxRow?.max_no||0)+1,base=Math.floor(outstanding/Number(row.requested_installment_count)),remainder=outstanding-base*Number(row.requested_installment_count);
+        const newSchedule=[];
+        for(let i=0;i<Number(row.requested_installment_count);i++)newSchedule.push({installment_number:firstNo+i,due_date:repaymentDueDate(row.requested_first_due_date,row.requested_frequency,i),amount_due_ugx:base+(i<remainder?1:0),amount_paid_ugx:0,status:'pending'});
+        const planId=current[0]?.plan_id;
+        if(!planId)return json({error:'The original plan reference is missing; schedule was not changed'},409);
+        const statements=[
+          env.DB.prepare("UPDATE repayment_change_requests SET status='applying' WHERE id=? AND status='pending' AND ROUND(COALESCE((SELECT SUM(CASE WHEN amount_due_ugx>amount_paid_ugx THEN amount_due_ugx-amount_paid_ugx ELSE 0 END) FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue')),0))=? AND (SELECT COUNT(*) FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND amount_due_ugx>amount_paid_ugx)=? AND (SELECT COUNT(*) FROM transactions WHERE device_imei=? AND org_id=? AND status IN ('pending','processing'))=0").bind(id,row.device_imei,row.org_id,outstanding,row.device_imei,row.org_id,current.length,row.device_imei,row.org_id),
+          env.DB.prepare("UPDATE schedules SET status='superseded' WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue') AND EXISTS(SELECT 1 FROM repayment_change_requests WHERE id=? AND status='applying')").bind(row.device_imei,row.org_id,id),
+          ...newSchedule.map(item=>env.DB.prepare("INSERT INTO schedules(device_imei,plan_id,installment_number,due_date,amount_due_ugx,amount_paid_ugx,status,org_id) SELECT ?,?,?,?,?,0,'pending',? WHERE EXISTS(SELECT 1 FROM repayment_change_requests WHERE id=? AND status='applying') AND NOT EXISTS(SELECT 1 FROM schedules WHERE device_imei=? AND org_id=? AND status IN ('pending','overdue'))").bind(row.device_imei,planId,item.installment_number,item.due_date,item.amount_due_ugx,row.org_id,id,row.device_imei,row.org_id)),
+          env.DB.prepare("UPDATE repayment_change_requests SET status='approved',outstanding_balance_ugx=?,approved_schedule_json=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='applying'").bind(outstanding,JSON.stringify(newSchedule),requestAdmin.email,id),
+          env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('repayment_change_request',?,'approved',?,?)").bind(id,JSON.stringify({reviewed_by:requestAdmin.email,outstanding_balance_ugx:outstanding,new_schedule:newSchedule}),row.org_id),
+        ];
+        await env.DB.batch(statements);
+        const final=await env.DB.prepare('SELECT status FROM repayment_change_requests WHERE id=?').bind(id).first();
+        if(final?.status!=='approved')return json({error:'Schedule changed during review. Refresh the request and try again.'},409);
+        try{
+          const link=await env.DB.prepare('SELECT application_id,retailer_email FROM retailer_device_commissions WHERE device_imei=? AND org_id=?').bind(row.device_imei,row.org_id).first();
+          if(link){await ensureRetailerApplicationEvents(env);await env.DB.prepare('INSERT INTO retailer_application_events(id,application_id,status,actor_type,actor_id,action,details_json,org_id) VALUES(?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),link.application_id,'schedule_updated','admin',requestAdmin.email,'repayment_schedule_updated',JSON.stringify({request_id:id,outstanding_balance_ugx:outstanding,new_schedule:newSchedule}),row.org_id).run();await notifyRetailer(env,link.retailer_email,row.org_id,'schedule_updated','The admin approved the revised repayment schedule. The remaining balance has been redistributed; all prior payments are preserved.');}
+          await notifyAdmins(env,row.org_id,'schedule_updated','Repayment schedule updated for device '+row.device_imei+'.');
+          const d=await env.DB.prepare('SELECT fcm_token FROM devices WHERE imei=? AND org_id=?').bind(row.device_imei,row.org_id).first();
+          if(d?.fcm_token)await sendFcm(env,d.fcm_token,{type:'schedule_updated',title:'Repayment schedule updated',body:'Your remaining balance and future due dates have been updated.',device_imei:row.device_imei});
+        }catch(notificationError){console.error('Schedule update notification failed',{id,message:notificationError?.message});}
+        return json({ok:true,status:'approved',outstanding_balance_ugx:outstanding,new_schedule:newSchedule});
       }
 
       const retailerResponse = await handleRetailerWorkflowRoute(request, env);
