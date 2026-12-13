@@ -1,4 +1,5 @@
 import { getRequestAdmin } from './admin-auth.js';
+import { collectPayment } from './rohopay.js';
 
 const ORIGINS = new Set([
   'https://retailers-dashboard.whiteghostpheonix.workers.dev',
@@ -121,6 +122,50 @@ function cleanText(v,max=250){return String(v||'').trim().slice(0,max);}
 function applicationWorkflowStatus(a){if(a.status!=='registered')return a.status;const required=Number(a.has_deposit)===1&&Number(a.deposit_amount||0)>0;const paid=Number(a.first_paid_ugx||0);if(required&&paid<Number(a.deposit_amount))return 'deposit_pending';if(a.enrollment_status==='enrolled')return 'provisioned';if(required)return 'deposit_paid';return 'registered';}
 function validImei(v){const s=cleanText(v,20);if(!/^\d{15}$/.test(s))return false;let sum=0;for(let i=0;i<s.length;i++){let n=Number(s[s.length-1-i]);if(i%2){n*=2;if(n>9)n-=9;}sum+=n;}return sum%10===0;}
 function generatePaymentCode(){const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let code='SG';for(let i=0;i<4;i++)code+=alphabet[Math.floor(Math.random()*alphabet.length)];return code;}
+
+function normalizeUgandaMobile(value) {
+ const digits=String(value||'').replace(/\D/g,'');
+ const normalized=digits.startsWith('0')?'256'+digits.slice(1):(digits.startsWith('7')||digits.startsWith('3'))?'256'+digits:digits;
+ if(!/^256[37]\d{8}$/.test(normalized))bad('A valid Uganda mobile number is required for the customer ROHOPay PIN prompt',409);
+ return normalized;
+}
+async function requestApplicationDeposit(env,application,origin) {
+ const customer=JSON.parse(application.customer_json||'{}'),device=JSON.parse(application.device_json||'{}');
+ const plan=await env.DB.prepare('SELECT has_deposit,deposit_amount,plan_name FROM payment_plans WHERE id=? AND org_id=?').bind(application.plan_id,application.org_id).first();
+ if(!plan)bad('Selected payment plan no longer exists',409);
+ const amount=Math.round(Number(plan.has_deposit)===1?Number(plan.deposit_amount||0):0);
+ if(amount<=0)return {required:false,status:'not_required'};
+ const imei=cleanText(device.imei,20);
+ const schedule=await env.DB.prepare('SELECT id,amount_due_ugx,amount_paid_ugx FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number LIMIT 1').bind(imei,application.org_id).first();
+ if(!schedule)bad('The approved deposit schedule is missing; no payment was requested',409);
+ if(Number(schedule.amount_paid_ugx||0)>=Number(schedule.amount_due_ugx||0))return {required:true,status:'paid'};
+ const phone=normalizeUgandaMobile(customer.phone);
+ let txn=await env.DB.prepare("SELECT id,reference,status,provider_tx_id,provider_payload FROM transactions WHERE device_imei=? AND org_id=? AND provider='rohopay' AND status IN ('pending','processing') ORDER BY id DESC LIMIT 1").bind(imei,application.org_id).first();
+ if(txn&&!String(txn.reference||'').startsWith('SGD-'))bad('Another customer payment is awaiting confirmation. The deposit prompt was not duplicated.',409);
+ if(txn?.provider_tx_id)return {required:true,status:'pending',reference:txn.reference,reused:true};
+ let merchantRef=txn?.reference;
+ if(!merchantRef){
+  const count=await env.DB.prepare("SELECT COUNT(*) AS total FROM transactions WHERE device_imei=? AND org_id=? AND provider='rohopay' AND reference LIKE 'SGD-%'").bind(imei,application.org_id).first();
+  merchantRef='SGD-'+application.id.replace(/-/g,'').slice(0,20)+'-'+(Number(count?.total||0)+1);
+  const inserted=await env.DB.prepare("INSERT INTO transactions(device_imei,org_id,amount_ugx,payment_method,reference,status,provider,fee_amount,net_amount,updated_at) VALUES(?,?,?,'RohoPay',?,'pending','rohopay',0,?,CURRENT_TIMESTAMP)").bind(imei,application.org_id,amount,merchantRef,amount).run();
+  txn={id:inserted.meta.last_row_id,reference:merchantRef,status:'pending',provider_tx_id:null};
+ }
+ const callbackUrl=origin+'/api/rohopay-callback?ref='+encodeURIComponent(merchantRef);
+ try {
+  const providerResult=await collectPayment(env,{phone,amount,currency:'UGX',description:'Initial device deposit - '+imei,callbackUrl,idempotencyKey:merchantRef});
+  const providerId=providerResult?.transaction_id||providerResult?.id||null;
+  await env.DB.prepare("UPDATE transactions SET provider_tx_id=?,provider_payload=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(providerId?String(providerId):null,JSON.stringify(providerResult||{}),txn.id).run();
+  await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),application.retailer_email,'deposit_request_pending','ROHOPay has sent the initial deposit PIN prompt to the customer phone ending '+phone.slice(-4)+'. Awaiting signed payment confirmation.',application.org_id).run();
+  await recordApplicationEvent(env,application.id,application.org_id,'deposit_pending','system','ROHOPay','initial_deposit_prompted',{amount_ugx:amount,reference:merchantRef});
+  return {required:true,status:'pending',reference:merchantRef,phone_last4:phone.slice(-4),provider_status:providerResult?.status||'pending'};
+ } catch(error) {
+  await env.DB.prepare("UPDATE transactions SET provider_payload=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(JSON.stringify({status:'unknown',error:String(error?.message||error).slice(0,300)}),txn.id).run();
+  await env.DB.prepare('INSERT INTO retailer_notifications(id,retailer_email,kind,message,org_id) VALUES(?,?,?,?,?)').bind(uuid(),application.retailer_email,'deposit_request_unconfirmed','The deposit request could not be confirmed by the payment service. Do not ask the customer to pay again until the payment status is checked.',application.org_id).run();
+  await recordApplicationEvent(env,application.id,application.org_id,'deposit_pending','system','ROHOPay','initial_deposit_prompt_unconfirmed',{reference:merchantRef});
+  return {required:true,status:'pending',reference:merchantRef,confirmation_required:true};
+ }
+}
+
 
 export async function handleRetailerWorkflowRoute(request,env) {
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/',method=request.method,origin=request.headers.get('Origin')||'';
