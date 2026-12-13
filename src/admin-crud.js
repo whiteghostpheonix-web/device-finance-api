@@ -51,6 +51,11 @@ async function hydrateMedia(env, row, fields) {
   return output;
 }
 
+async function ensureKycAmendmentsTable(env) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS kyc_amendments (id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, org_id TEXT NOT NULL, reason TEXT NOT NULL, previous_json TEXT NOT NULL, amended_json TEXT NOT NULL, amended_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_kyc_amendments_entity ON kyc_amendments(entity_type,entity_id,created_at)').run();
+}
+
 async function scopedDevice(env, admin, imei) {
   return admin.role === 'SUPER_ADMIN'
     ? env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone, enrollment_status FROM devices WHERE imei = ?').bind(imei).first()
@@ -96,7 +101,7 @@ export async function handleAdminCrudRoute(request, env, json) {
   const method = request.method;
   const isRoute = path === '/api/customers' || path.startsWith('/api/customers/') ||
     path === '/api/resellers' || path.startsWith('/api/resellers/') ||
-    path === '/api/validate-nin' || path === '/api/assign-plan' || path === '/api/payments' || /^\/api\/plans\/\d+$/.test(path);
+    path === '/api/validate-nin' || path === '/api/assign-plan' || path === '/api/payments' || path === '/api/kyc-amendments' || /^\/api\/plans\/\d+$/.test(path);
   if (!isRoute) return null;
 
   const admin = await getRequestAdmin(request, env);
@@ -108,6 +113,47 @@ export async function handleAdminCrudRoute(request, env, json) {
       const body = await request.json().catch(() => null);
       const nin = textOf(body?.nin, 32).toUpperCase();
       return json({ valid: validNin(nin), reason: validNin(nin) ? null : 'Invalid Uganda NIN format. Expected CM/CF + 12 characters', verification: 'format_only' });
+    }
+
+    if (path === '/api/kyc-amendments' && method === 'GET') {
+      await ensureKycAmendmentsTable(env);
+      const entityType=textOf(url.searchParams.get('entity_type'),32),entityId=textOf(url.searchParams.get('entity_id'),160);
+      const rows=await env.DB.prepare('SELECT id,entity_type,entity_id,reason,previous_json,amended_json,amended_by,created_at FROM kyc_amendments WHERE (?=1 OR org_id=?) AND (?=\'\' OR entity_type=?) AND (?=\'\' OR entity_id=?) ORDER BY created_at DESC LIMIT 100').bind(admin.role==='SUPER_ADMIN'?1:0,admin.org_id,entityType,entityType,entityId,entityId).all();
+      return json(rows.results || []);
+    }
+
+    const customerAmendmentMatch = path.match(/^\/api\/customers\/([^/]+)\/kyc-amendments$/);
+    if (customerAmendmentMatch && method === 'POST') {
+      if (admin.role !== 'SUPER_ADMIN') return jsonError(json, 'Only a super admin can authorize a locked customer KYC amendment', 403);
+      const imei=decodeURIComponent(customerAmendmentMatch[1]),device=await scopedDevice(env,admin,decodeURIComponent(customerAmendmentMatch[1]));
+      if(!device)return jsonError(json,'Device not found in your organization',404);
+      const current=await env.DB.prepare('SELECT * FROM customers WHERE imei=? AND org_id=? ORDER BY id DESC LIMIT 1').bind(imei,device.org_id).first();
+      if(!current)return jsonError(json,'Customer KYC record not found',404);
+      const b=await request.json().catch(()=>null),reason=textOf(b?.reason,1000);
+      if(!b||reason.length<10)return jsonError(json,'A valid correction reason (at least 10 characters) is required');
+      const nin=textOf(b.nin??current.nin,32).toUpperCase()||null;
+      if(nin&&!validNin(nin))return jsonError(json,'Enter a valid Uganda NIN');
+      const income=b.monthly_income===undefined?current.monthly_income:(b.monthly_income===null||b.monthly_income===''?null:Number(b.monthly_income));
+      if(income!==null&&(!Number.isFinite(income)||income<0))return jsonError(json,'Monthly income must be a valid non-negative number');
+      const media={
+        photo_url:b.photo_base64?await savePrivateImage(env,device.org_id,imei,'customer-photo-amendment',b.photo_base64):current.photo_url,
+        photo_with_reseller_url:b.photo_with_reseller_base64?await savePrivateImage(env,device.org_id,imei,'customer-retailer-photo-amendment',b.photo_with_reseller_base64):current.photo_with_reseller_url,
+        device_photo_url:b.device_photo_base64?await savePrivateImage(env,device.org_id,imei,'device-photo-amendment',b.device_photo_base64):current.device_photo_url,
+        id_front_url:b.id_front_base64?await savePrivateImage(env,device.org_id,imei,'customer-id-front-amendment',b.id_front_base64):current.id_front_url,
+        id_back_url:b.id_back_base64?await savePrivateImage(env,device.org_id,imei,'customer-id-back-amendment',b.id_back_base64):current.id_back_url,
+      };
+      const amended={full_name:textOf(b.full_name??current.full_name,160),phone:textOf(b.phone??current.phone,40)||null,nin,dob:textOf(b.dob??current.dob,20)||null,address:textOf(b.address??current.address,1000)||null,occupation:textOf(b.occupation??current.occupation,120)||null,monthly_income:income,...media};
+      if(!amended.full_name)return jsonError(json,'Customer full name is required');
+      const keys=['full_name','phone','nin','dob','address','occupation','monthly_income','photo_url','photo_with_reseller_url','device_photo_url','id_front_url','id_back_url'];
+      const previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID();
+      await ensureKycAmendmentsTable(env);
+      await env.DB.batch([
+        env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(id,'customer',imei,device.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
+        env.DB.prepare("UPDATE customers SET full_name=?,phone=?,nin=?,dob=?,address=?,occupation=?,monthly_income=?,photo_url=?,photo_with_reseller_url=?,device_photo_url=?,id_front_url=?,id_back_url=?,nin_verified=0,kyc_status='amended_pending_review',updated_at=CURRENT_TIMESTAMP WHERE imei=? AND org_id=?").bind(amended.full_name,amended.phone,amended.nin,amended.dob,amended.address,amended.occupation,amended.monthly_income,amended.photo_url,amended.photo_with_reseller_url,amended.device_photo_url,amended.id_front_url,amended.id_back_url,imei,device.org_id),
+        env.DB.prepare('UPDATE devices SET customer_name=?,customer_phone=?,nin=? WHERE imei=? AND org_id=?').bind(amended.full_name,amended.phone,amended.nin,imei,device.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('customer',?,'customer_kyc_amended',?,?)").bind(imei,JSON.stringify({amendment_id:id,reason,amended_by:admin.email}),device.org_id),
+      ]);
+      return json({success:true,amendment_id:id,kyc_status:'amended_pending_review'});
     }
 
     const customerMatch = path.match(/^\/api\/customers\/([^/]+)$/);
@@ -153,6 +199,27 @@ export async function handleAdminCrudRoute(request, env, json) {
       return json({ success: true, imei, kyc_status: 'submitted' });
     }
 
+    const guarantorAmendmentMatch = path.match(/^\/api\/customers\/([^/]+)\/guarantors\/([12])\/kyc-amendments$/);
+    if (guarantorAmendmentMatch && method === 'POST') {
+      if(admin.role!=='SUPER_ADMIN')return jsonError(json,'Only a super admin can authorize a locked guarantor KYC amendment',403);
+      const imei=decodeURIComponent(guarantorAmendmentMatch[1]),slot=Number(guarantorAmendmentMatch[2]),device=await scopedDevice(env,admin,decodeURIComponent(guarantorAmendmentMatch[1]));
+      if(!device)return jsonError(json,'Device not found in your organization',404);
+      const current=await env.DB.prepare('SELECT * FROM guarantors WHERE customer_imei=? AND slot=? AND org_id=? ORDER BY id DESC LIMIT 1').bind(imei,slot,device.org_id).first();
+      if(!current)return jsonError(json,'Guarantor record not found',404);
+      const b=await request.json().catch(()=>null),reason=textOf(b?.reason,1000);
+      if(!b||reason.length<10)return jsonError(json,'A valid correction reason (at least 10 characters) is required');
+      const amended={full_name:textOf(b.full_name??current.full_name,160)||null,phone:textOf(b.phone??current.phone,40)||null,relationship:textOf(b.relationship??current.relationship,100)||null};
+      if(!amended.full_name||!amended.phone)return jsonError(json,'Guarantor name and phone are required');
+      const previous={full_name:current.full_name,phone:current.phone,relationship:current.relationship},id=crypto.randomUUID(),entityId=imei+':'+slot;
+      await ensureKycAmendmentsTable(env);
+      await env.DB.batch([
+        env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(id,'guarantor',entityId,device.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
+        env.DB.prepare('UPDATE guarantors SET full_name=?,phone=?,relationship=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND org_id=?').bind(amended.full_name,amended.phone,amended.relationship,current.id,device.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('guarantor',?,'guarantor_kyc_amended',?,?)").bind(entityId,JSON.stringify({amendment_id:id,reason,amended_by:admin.email}),device.org_id),
+      ]);
+      return json({success:true,amendment_id:id});
+    }
+
     const guarantorMatch = path.match(/^\/api\/customers\/([^/]+)\/guarantors$/);
     if (guarantorMatch && method === 'POST') {
       const imei = decodeURIComponent(guarantorMatch[1]);
@@ -195,6 +262,31 @@ export async function handleAdminCrudRoute(request, env, json) {
         env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('retailer',?,'retailer_kyc_locked',?,?)").bind(email, JSON.stringify({ locked_by: admin.email, reason: 'onboarding_verified' }), row.org_id),
       ]);
       return json({ success: true, kyc_locked: true });
+    }
+
+    const retailerAmendmentMatch = path.match(/^\/api\/resellers\/([^/]+)\/kyc-amendments$/);
+    if (retailerAmendmentMatch && method === 'POST') {
+      if(admin.role!=='SUPER_ADMIN')return jsonError(json,'Only a super admin can authorize a locked retailer KYC amendment',403);
+      const email=emailOf(decodeURIComponent(retailerAmendmentMatch[1])),current=await env.DB.prepare('SELECT * FROM resellers WHERE lower(email)=?').bind(email).first();
+      if(!current||(admin.org_id&&current.org_id!==admin.org_id))return jsonError(json,'Retailer not found',404);
+      const b=await request.json().catch(()=>null),reason=textOf(b?.reason,1000);
+      if(!b||reason.length<10)return jsonError(json,'A valid correction reason (at least 10 characters) is required');
+      const nin=textOf(b.nin??current.nin,32).toUpperCase();
+      if(nin&&!validNin(nin))return jsonError(json,'Enter a valid Uganda NIN');
+      const media={
+        id_front_url:b.id_front_base64?await savePrivateImage(env,current.org_id,email,'retailer-id-front-amendment',b.id_front_base64):current.id_front_url,
+        id_back_url:b.id_back_base64?await savePrivateImage(env,current.org_id,email,'retailer-id-back-amendment',b.id_back_base64):current.id_back_url,
+      };
+      const amended={name:textOf(b.name??current.name,160),phone:textOf(b.phone??current.phone,40),address:textOf(b.address??current.address,1000),nin,occupation:textOf(b.occupation??current.occupation,120),...media};
+      if(!amended.name)return jsonError(json,'Retailer name is required');
+      const keys=['name','phone','address','nin','occupation','id_front_url','id_back_url','nin_verified'],previous=Object.fromEntries(keys.map(k=>[k,current[k]??null])),id=crypto.randomUUID();
+      await ensureKycAmendmentsTable(env);
+      await env.DB.batch([
+        env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(id,'retailer',email,current.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
+        env.DB.prepare('UPDATE resellers SET name=?,phone=?,address=?,nin=?,occupation=?,id_front_url=?,id_back_url=?,nin_verified=0,updated_at=CURRENT_TIMESTAMP WHERE lower(email)=? AND org_id=?').bind(amended.name,amended.phone,amended.address,amended.nin,amended.occupation,amended.id_front_url,amended.id_back_url,email,current.org_id),
+        env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('retailer',?,'retailer_kyc_amended',?,?)").bind(email,JSON.stringify({amendment_id:id,reason,amended_by:admin.email}),current.org_id),
+      ]);
+      return json({success:true,amendment_id:id,kyc_locked:false,requires_reverification:true});
     }
 
     const resellerMatch = path.match(/^\/api\/resellers\/([^/]+)$/);
