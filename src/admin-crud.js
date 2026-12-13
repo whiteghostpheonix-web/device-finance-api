@@ -183,7 +183,8 @@ export async function handleAdminCrudRoute(request, env, json) {
       const previous={full_name:current.full_name,phone:current.phone,relationship:current.relationship,address:current.address,occupation:current.occupation,photo_url:current.photo_url,id_front_url:current.id_front_url};
       const amendmentId=crypto.randomUUID(),guarantorAuthId=crypto.randomUUID(),deviceAuthId=crypto.randomUUID();
       await ensureKycAmendmentsTable(env);
-      const deviceColumn=current.slot===1?'guarantor1':'guarantor2';
+      if(![1,2].includes(Number(current.slot)))return jsonError(json,'Invalid guarantor slot',409);
+      const deviceColumn=Number(current.slot)===1?'guarantor1':'guarantor2';
       await env.DB.batch([
         env.DB.prepare('INSERT INTO kyc_amendments(id,entity_type,entity_id,org_id,reason,previous_json,amended_json,amended_by) VALUES(?,?,?,?,?,?,?,?)').bind(amendmentId,'guarantor',String(guarantorId),device.org_id,reason,JSON.stringify(previous),JSON.stringify(amended),admin.email),
         env.DB.prepare("INSERT INTO kyc_amendment_authorizations(id,table_name,entity_id,org_id,expires_at) VALUES(?,'guarantors',?,?,datetime('now','+5 minutes'))").bind(guarantorAuthId,String(guarantorId),device.org_id),
