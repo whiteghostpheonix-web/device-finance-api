@@ -638,14 +638,14 @@ export default {
       }
 
       if (path === '/api/apk/latest' && request.method === 'GET') {
-        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.7.apk').trim();
+        const apkKey = 'signal-dpc-v0.3.4.apk';
         const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'No verified DPC release is published yet' }, 503);
         const digest = await crypto.subtle.digest('SHA-256', await apk.arrayBuffer());
         const digestBytes = new Uint8Array(digest);
         const sha256 = [...digestBytes].map(b => b.toString(16).padStart(2, '0')).join('');
         const sha256_base64 = btoa(String.fromCharCode(...digestBytes));
-        return json({ version: '0.3.2', version_code: 29, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
+        return json({ version: '0.3.4', version_code: 31, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
       }
 
       // ── Health ────────────────────────────────
@@ -1612,7 +1612,7 @@ if (REF) {
         const imei = decodeURIComponent(path.split('/')[3]);
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
-        const apkKey = String(env.DPC_APK_KEY || 'signal-dpc-v0.2.7.apk').trim();
+        const apkKey = 'signal-dpc-v0.3.4.apk';
         const apkUrl = 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + apkKey;
         const apk = await env.APK_BUCKET.get(apkKey);
         if (!apk) return json({ error: 'DPC APK is not published yet. No enrollment credentials were changed.' }, 404);
