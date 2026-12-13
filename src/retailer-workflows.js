@@ -68,6 +68,33 @@ async function sendRetailerOtp(env,email,otp) {
   const res=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:'Signal <onboarding@resend.dev>',to:email,subject:'Your Signal retailer sign-in code',html:`<h2>Signal Retailer Portal</h2><p>Your sign-in code is:</p><h1 style="font-family:monospace;letter-spacing:8px">${otp}</h1><p>This code expires in ${OTP_MINUTES} minutes.</p>`,text:`Your Signal retailer sign-in code is ${otp}. It expires in ${OTP_MINUTES} minutes.`})});
   if(!res.ok){console.error('Retailer OTP delivery failed',res.status);throw new Error('Email provider rejected the sign-in email');}
 }
+async function saveRetailerProfilePhoto(env, orgId, email, data) {
+  if (!data) return null;
+  if (typeof data !== 'string' || data.length > 7_000_000) bad('Profile photo is too large (maximum 5 MB)');
+  const match = data.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) bad('Profile photo must be a JPEG, PNG or WebP camera image');
+  if (!env.MEDIA_BUCKET) bad('Image storage is unavailable', 503);
+  const bytes = Uint8Array.from(atob(match[2]), character => character.charCodeAt(0));
+  if (bytes.length > 5 * 1024 * 1024) bad('Profile photo is too large (maximum 5 MB)');
+  const ext = match[1].split('/')[1];
+  const key = `retailer-profile/${orgId}/${encodeURIComponent(email)}/avatar-${uuid()}.${ext}`;
+  await env.MEDIA_BUCKET.put(key, bytes, { httpMetadata: { contentType: match[1] } });
+  return key;
+}
+async function retailerProfilePhotoDataUrl(env, stored) {
+  if (!stored || !env.MEDIA_BUCKET) return null;
+  let key = String(stored);
+  const prefix = 'https://device-finance-api.whiteghostpheonix.workers.dev/media/';
+  if (key.startsWith(prefix)) key = key.slice(prefix.length);
+  if (/^https?:\/\//i.test(key)) return key;
+  const object = await env.MEDIA_BUCKET.get(key);
+  if (!object) return null;
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${object.httpMetadata?.contentType || 'image/jpeg'};base64,${btoa(binary)}`;
+}
+
 async function saveMedia(env, appId, data, key) {
   if(!data) return null;
   if(typeof data!=='string'||data.length>7_000_000) bad(`${key} image is too large (maximum 5 MB)`);
@@ -117,6 +144,21 @@ export async function handleRetailerWorkflowRoute(request,env) {
   }
   if(retailerPath){
    const retailer=await retailerSession(request,env); if(!retailer)return reply({error:'Unauthorized'},401,origin); const email=emailOf(retailer.email),orgId=retailer.org_id||'org-signal-electronics';
+   if(path==='/api/retailer/profile'&&method==='GET'){
+    const row=await env.DB.prepare('SELECT email,name,phone,region,photo_url,nin,nin_verified,id_front_url,id_back_url,org_id FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
+    if(!row)return reply({error:'Retailer profile not found'},404,origin);
+    return reply({profile:{email:row.email,name:row.name,phone:row.phone,region:row.region,photo_url:await retailerProfilePhotoDataUrl(env,row.photo_url),kyc_locked:Number(row.nin_verified)===1,kyc_verified:Number(row.nin_verified)===1}},200,origin);
+   }
+   if(path==='/api/retailer/profile'&&method==='PUT'){
+    const b=await body(request),row=await env.DB.prepare('SELECT email,photo_url FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
+    if(!row)return reply({error:'Retailer profile not found'},404,origin);
+    let photo=row.photo_url;
+    if(b.photo_base64){photo=await saveRetailerProfilePhoto(env,orgId,email,b.photo_base64);}
+    if(!photo)bad('Capture a profile photo before saving');
+    await env.DB.prepare('UPDATE resellers SET photo_url=?,updated_at=CURRENT_TIMESTAMP WHERE lower(email)=? AND org_id=?').bind(photo,email,orgId).run();
+    await env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('retailer',?,'retailer_profile_photo_updated',?,?)").bind(email,JSON.stringify({updated_by:email}),orgId).run();
+    return reply({ok:true,profile:{email,photo_url:await retailerProfilePhotoDataUrl(env,photo)}},200,origin);
+   }
    if(path==='/api/retailer/catalog'&&method==='GET'){
     const q=await env.DB.prepare(`SELECT d.id,d.device_model,d.device_type,d.selling_price_ugx FROM retailer_catalog_devices d WHERE d.active=1 AND d.org_id=? AND EXISTS(SELECT 1 FROM retailer_catalog_device_plans p WHERE p.catalog_device_id=d.id AND p.org_id=d.org_id AND p.visible=1) ORDER BY d.device_model`).bind(orgId).all();
     return reply({devices:q.results||[]},200,origin);
