@@ -27,6 +27,7 @@ class RepaymentChangeTests(unittest.TestCase):
         VALUES('req-1','356789012345678','org-a','pending',27000);
         """)
         self.imei, self.org, self.request_id = "356789012345678", "org-a", "req-1"
+        self.db.commit()
 
     def current_schedules(self):
         return self.db.execute(
