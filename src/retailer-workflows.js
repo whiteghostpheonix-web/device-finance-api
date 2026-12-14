@@ -224,7 +224,8 @@ export async function handleRetailerWorkflowRoute(request,env) {
    const retailer=await retailerSession(request,env); if(!retailer)return reply({error:'Unauthorized'},401,origin); const email=emailOf(retailer.email),orgId=retailer.org_id||'org-signal-electronics';
    if(path==='/api/retailer/media'&&method==='GET'){
     const appId=cleanText(url.searchParams.get('application_id'),80),key=cleanText(url.searchParams.get('key'),300);
-    if(!appId||!new RegExp('^retailer-kyc/'+appId.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\    if(!appId||!key.startsWith(`retailer-kyc/${appId}/`))bad('Invalid KYC media reference',400);')+'/[a-z0-9_-]+\\\\.(?:jpeg|png|webp)
+    const prefix='retailer-kyc/'+appId+'/';
+    if(!/^[a-z0-9_-]{1,80}$/i.test(appId)||!key.startsWith(prefix)||key.includes('..')||key.includes('\\\\')||key.slice(prefix.length).includes('/')||!/^[a-z0-9_-]+\\.(?:jpeg|png|webp)$/i.test(key.slice(prefix.length)))bad('Invalid KYC media reference',400);
     const row=await env.DB.prepare('SELECT id FROM retailer_applications WHERE id=? AND retailer_email=? AND org_id=?').bind(appId,email,orgId).first();
     if(!row)return reply({error:'Application not found'},404,origin);
     if(!env.MEDIA_BUCKET)return reply({error:'KYC image storage is unavailable'},503,origin);
