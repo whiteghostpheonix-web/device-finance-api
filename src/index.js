@@ -642,9 +642,9 @@ export default {
         if (!/^[a-f0-9]{64}$/.test(enrollmentToken)) return json({ error: 'Invalid enrollment credential' }, 400);
         const enrollmentTokenHash = await sha256Hex(enrollmentToken);
         const enrollmentExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-        await env.DB.prepare(`INSERT INTO devices (imei, org_id, customer_name, customer_phone, status, reseller_email, payment_code, enrollment_token_hash, enrollment_expires_at, enrollment_status)
+        const deviceInsert = env.DB.prepare(`INSERT INTO devices (imei, org_id, customer_name, customer_phone, status, reseller_email, payment_code, enrollment_token_hash, enrollment_expires_at, enrollment_status)
           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 'pending')`)
-          .bind(imei, orgId, customerName, customerPhone || null, resellerEmail || null, paymentCode, enrollmentTokenHash, enrollmentExpiresAt).run();
+          .bind(imei, orgId, customerName, customerPhone || null, resellerEmail || null, paymentCode, enrollmentTokenHash, enrollmentExpiresAt);
 
         let installmentsCreated = 0;
         if (plan) {
@@ -664,29 +664,33 @@ export default {
             }
           }
           const base = new Date(startDate + 'T00:00:00.000Z');
-          const statements = rows.map((item, index) => {
+          const scheduleRows = rows.map((item, index) => {
             const due = new Date(base);
             if (item.month_index !== undefined && item.month_index !== null) {
               const day = base.getUTCDate();
               due.setUTCDate(1);
               due.setUTCMonth(base.getUTCMonth() + item.month_index);
-              const lastDay = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth() + 1, 0)).getUTCDate();
+              const lastDay = new Date(Date.UTC(due.getUTCFullYear(), due.getUTCMonth() + 1, 0)).getDate();
               due.setUTCDate(Math.min(day, lastDay));
             } else due.setUTCDate(due.getUTCDate() + Number(item.offset_days || 0));
-            const number = Number(item.installment_number || index + 1);
-            return env.DB.prepare(`INSERT INTO schedules (device_imei, org_id, plan_id, installment_number, due_date, amount_due_ugx, status)
-              VALUES (?, ?, ?, ?, ?, ?, 'pending')`).bind(imei, orgId, planId, number, due.toISOString().slice(0, 10), Number(item.amount_ugx));
+            return {
+              installment_number: Number(item.installment_number || index + 1),
+              due_date: due.toISOString().slice(0, 10),
+              amount_due_ugx: Math.round(Number(item.amount_ugx)),
+            };
           });
-          try {
-            for (let i = 0; i < statements.length; i += 20) await env.DB.batch(statements.slice(i, i + 20));
-          } catch (scheduleError) {
-            // Registration is not complete if its selected plan schedule cannot be created.
-            // Remove only this just-created device and its partial schedule before returning an error.
-            await env.DB.prepare('DELETE FROM schedules WHERE device_imei = ? AND org_id = ?').bind(imei, orgId).run();
-            await env.DB.prepare('DELETE FROM devices WHERE imei = ? AND org_id = ?').bind(imei, orgId).run();
-            throw scheduleError;
-          }
-          installmentsCreated = statements.length;
+          // D1 batch is one atomic transaction. The device and its complete schedule
+          // either both persist or both roll back; no compensating DELETE can erase
+          // immutable repayment history after migration 0012 is applied.
+          const scheduleInsert = env.DB.prepare(`INSERT INTO schedules
+            (device_imei, org_id, plan_id, installment_number, due_date, amount_due_ugx, status)
+            SELECT ?, ?, ?, CAST(json_extract(value, '$.installment_number') AS INTEGER),
+              json_extract(value, '$.due_date'), CAST(json_extract(value, '$.amount_due_ugx') AS INTEGER), 'pending'
+            FROM json_each(?)`).bind(imei, orgId, planId, JSON.stringify(scheduleRows));
+          await env.DB.batch([deviceInsert, scheduleInsert]);
+          installmentsCreated = scheduleRows.length;
+        } else {
+          await deviceInsert.run();
         }
         await logAudit(env, 'device', imei, 'registered', { customer_name: customerName, reseller_email: resellerEmail || null, plan_id: planId, installments_created: installmentsCreated });
         return json({ success: true, imei, payment_code: paymentCode, enrollment_token: enrollmentToken, plan_assigned: Boolean(plan), installments_created: installmentsCreated }, 201);
