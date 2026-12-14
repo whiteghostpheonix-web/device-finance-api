@@ -11,5 +11,5 @@ test('Super Admin repayment review page has valid inline JavaScript and uses the
   assert.match(html, /localStorage\.getItem\(["']admin_token["']\)/);
   assert.match(html, /\/api\/admin\/repayment-change-requests/);
   assert.match(html, /\/decision/);
-  assert.match(html, /schedule_snapshot_json/);
+  assert.match(html, /schedule_snapshot_json/);\n  assert.match(html, /function proposedSchedule/);\n  assert.match(html, /Request \\\"approved\\\"/);
 });
