@@ -222,6 +222,18 @@ export async function handleRetailerWorkflowRoute(request,env) {
   }
   if(retailerPath){
    const retailer=await retailerSession(request,env); if(!retailer)return reply({error:'Unauthorized'},401,origin); const email=emailOf(retailer.email),orgId=retailer.org_id||'org-signal-electronics';
+   if(path==='/api/retailer/media'&&method==='GET'){
+    const appId=cleanText(url.searchParams.get('application_id'),80),key=cleanText(url.searchParams.get('key'),300);
+    if(!appId||!key.startsWith(`retailer-kyc/${appId}/`))bad('Invalid KYC media reference',400);
+    const row=await env.DB.prepare('SELECT id FROM retailer_applications WHERE id=? AND retailer_email=? AND org_id=?').bind(appId,email,orgId).first();
+    if(!row)return reply({error:'Application not found'},404,origin);
+    if(!env.MEDIA_BUCKET)return reply({error:'KYC image storage is unavailable'},503,origin);
+    const object=await env.MEDIA_BUCKET.get(key);if(!object)return reply({error:'KYC image not found'},404,origin);
+    const bytes=new Uint8Array(await object.arrayBuffer());let binary='';
+    for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+    const type=object.httpMetadata?.contentType||'image/jpeg';
+    return reply({data_url:`data:${type};base64,${btoa(binary)}`},200,origin);
+   }
    const provision=path.match(/^\/api\/retailer\/applications\/([^/]+)\/provision$/);
    if(provision&&method==='POST'){
     const id=decodeURIComponent(provision[1]),a=await env.DB.prepare('SELECT * FROM retailer_applications WHERE id=? AND retailer_email=? AND org_id=?').bind(id,email,orgId).first();
