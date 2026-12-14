@@ -465,7 +465,7 @@ export default {
         const [schedules,requests,plan]=await Promise.all([
           env.DB.prepare('SELECT * FROM schedules WHERE device_imei=? AND org_id=? ORDER BY installment_number,id').bind(device.imei,device.org_id).all(),
           (async()=>{await ensureRepaymentChangeRequestsTable(env);return env.DB.prepare('SELECT * FROM repayment_change_requests WHERE device_imei=? AND org_id=? ORDER BY created_at DESC LIMIT 50').bind(device.imei,device.org_id).all();})(),
-          env.DB.prepare('SELECT p.plan_name,p.frequency,p.installment_count,p.total_amount_ugx,p.deposit_amount,p.has_deposit FROM payment_plans p JOIN devices d ON d.plan_id=p.id WHERE d.imei=? AND d.org_id=?').bind(device.imei,device.org_id).first()
+          env.DB.prepare('SELECT p.plan_name,p.frequency,p.installment_count,p.total_amount_ugx,p.deposit_amount,p.has_deposit FROM payment_plans p JOIN schedules s ON s.plan_id=p.id WHERE s.device_imei=? AND s.org_id=? ORDER BY s.installment_number,s.id LIMIT 1').bind(device.imei,device.org_id).first()
         ]);
         const scheduleRows=schedules.results||[];
         const balanceUgx=scheduleRows.filter(row=>['pending','overdue'].includes(row.status)).reduce((sum,row)=>sum+Math.max(0,Math.round(Number(row.amount_due_ugx||0)-Number(row.amount_paid_ugx||0))),0);
