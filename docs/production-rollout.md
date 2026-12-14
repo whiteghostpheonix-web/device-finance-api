@@ -11,6 +11,7 @@ Baseline verified: 2026-12-14. This is a deployment checklist, not authorization
 - Production D1 migration ledger currently ends at `0010_retailer_commission_provisioning.sql`.
 - The live API's `rohopay.js`, `admin-plans.js`, `admin-workflows.js`, and `admin.js` source modules were byte-for-byte matched against the proposed branch where their Git blob hashes matched. Other modules were reviewed as extensions and require final review before release.
 - Production schema contains the columns referenced by migrations 0011 and 0012: customer/device/guarantor/retailer KYC fields and the schedule term fields. The existing schedule table uses `pending` and `overdue` rows; migration 0012 only blocks edits to assigned terms and deletion, while allowing status-only superseding.
+- The initial device-registration schedule insert was changed to a single atomic D1 batch (device row plus all schedule rows). Its `json_each(?)` insert SQL was syntax-checked against the production D1 schema using read-only `EXPLAIN`; no production rows were written. This removes the old compensating schedule-delete path that would conflict with migration 0012.
 
 ## Prepared changes
 
