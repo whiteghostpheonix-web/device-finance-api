@@ -26,6 +26,8 @@ class RepaymentChangeTests(unittest.TestCase):
         INSERT INTO repayment_change_requests(id,device_imei,org_id,status,outstanding_balance_ugx)
         VALUES('req-1','356789012345678','org-a','pending',27000);
         """)
+        migration = __import__("pathlib").Path(__file__).resolve().parents[1] / "migrations" / "0012_immutable_repayment_terms.sql"
+        self.db.executescript(migration.read_text(encoding="utf-8"))
         self.imei, self.org, self.request_id = "356789012345678", "org-a", "req-1"
         self.db.commit()
 
@@ -102,6 +104,16 @@ class RepaymentChangeTests(unittest.TestCase):
         self.assertEqual(self.db.execute(
             "SELECT status FROM repayment_change_requests WHERE id='req-1'"
         ).fetchone()["status"], "approved")
+
+    def test_assigned_plan_terms_and_original_schedule_rows_are_immutable(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE schedules SET plan_id=8 WHERE installment_number=1")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE schedules SET due_date='2027-05-01' WHERE installment_number=2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE schedules SET amount_due_ugx=999 WHERE installment_number=3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM schedules WHERE installment_number=1")
 
     def test_pending_provider_payment_prevents_schedule_replacement(self):
         self.db.execute(
