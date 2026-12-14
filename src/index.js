@@ -838,14 +838,21 @@ export default {
       }
 
       if (path === '/api/apk/latest' && request.method === 'GET') {
-        const apkKey = 'signal-dpc-v0.3.5.apk';
-        const apk = await env.APK_BUCKET.get(apkKey);
-        if (!apk) return json({ error: 'No verified DPC release is published yet' }, 503);
-        const digest = await crypto.subtle.digest('SHA-256', await apk.arrayBuffer());
+        const candidates = [
+          { key: 'signal-dpc-v0.3.5.apk', version: '0.3.5', version_code: 32 },
+          { key: 'signal-dpc-v0.3.4.apk', version: '0.3.4', version_code: 31 },
+        ];
+        let selected = null;
+        for (const candidate of candidates) {
+          const apk = await env.APK_BUCKET.get(candidate.key);
+          if (apk) { selected = { ...candidate, apk }; break; }
+        }
+        if (!selected) return json({ error: 'No verified DPC release is published yet' }, 503);
+        const digest = await crypto.subtle.digest('SHA-256', await selected.apk.arrayBuffer());
         const digestBytes = new Uint8Array(digest);
         const sha256 = [...digestBytes].map(b => b.toString(16).padStart(2, '0')).join('');
         const sha256_base64 = btoa(String.fromCharCode(...digestBytes));
-        return json({ version: '0.3.5', version_code: 32, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(apkKey), released: new Date().toISOString().slice(0, 10) });
+        return json({ version: selected.version, version_code: selected.version_code, sha256, sha256_base64, apk_url: 'https://device-finance-api.whiteghostpheonix.workers.dev/download/apk/' + encodeURIComponent(selected.key), released: new Date().toISOString().slice(0, 10) });
       }
 
       // ── Health ────────────────────────────────
