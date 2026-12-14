@@ -36,6 +36,30 @@ h1{font-size:24px;margin:0;color:#0f62fe}p{color:#64748b;margin:7px 0 0}.btn{bor
   const $ = id => document.getElementById(id);
   const money = value => "UGX " + Number(value || 0).toLocaleString("en-UG");
   const escapeText = value => String(value ?? "");
+  function addMonthsUtc(firstDate, months) {
+    const date = new Date(firstDate + "T00:00:00.000Z"), day = date.getUTCDate();
+    date.setUTCDate(1); date.setUTCMonth(date.getUTCMonth() + months);
+    const last = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    date.setUTCDate(Math.min(day, last));
+    return date.toISOString().slice(0, 10);
+  }
+  function proposedSchedule(item) {
+    const count = Number(item.requested_installment_count || 0);
+    const total = Math.round(Number(item.outstanding_balance_ugx || 0));
+    if (!Number.isInteger(count) || count < 1 || count > 120 || count > total) return [];
+    const base = Math.floor(total / count), remainder = total - base * count;
+    const frequency = String(item.requested_frequency || "monthly").toLowerCase();
+    return Array.from({length:count}, (_, index) => {
+      let due;
+      if (frequency === "monthly") due = addMonthsUtc(item.requested_first_due_date, index);
+      else {
+        const date = new Date(item.requested_first_due_date + "T00:00:00.000Z");
+        date.setUTCDate(date.getUTCDate() + index * (frequency === "weekly" ? 7 : 1));
+        due = date.toISOString().slice(0, 10);
+      }
+      return {installment_number:"Proposed " + (index + 1), due_date:due, amount_due_ugx:base + (index < remainder ? 1 : 0), amount_paid_ugx:0, status:"proposed"};
+    });
+  }
   let requests = [];
   function show(message, error=false) {
     const node=$("message"); node.textContent=message; node.classList.remove("hidden","error");
@@ -85,6 +109,11 @@ h1{font-size:24px;margin:0;color:#0f62fe}p{color:#64748b;margin:7px 0 0}.btn{bor
     let snapshot=[];try{snapshot=JSON.parse(item.schedule_snapshot_json||"[]")}catch{}
     const snapshotTitle=document.createElement("strong");snapshotTitle.textContent="Original unpaid schedule snapshot";article.append(snapshotTitle);
     const schedule=renderSchedule(snapshot);if(schedule instanceof Node)article.append(schedule);else{const p=document.createElement("div");p.innerHTML=schedule;article.append(p)}
+    const previewTitle=document.createElement("strong");previewTitle.textContent="Proposed revised schedule preview";previewTitle.style.display="block";previewTitle.style.marginTop="16px";article.append(previewTitle);
+    const previewRows=proposedSchedule(item);
+    const preview=renderSchedule(previewRows);
+    if(preview instanceof Node)article.append(preview);else{const p=document.createElement("div");p.textContent="The requested schedule cannot be previewed because its terms are invalid.";article.append(p)}
+    const previewNote=document.createElement("p");previewNote.className="muted";previewNote.textContent="Preview only. Approval rechecks the live outstanding balance and pending payments before replacing unpaid schedule rows; received payments remain unchanged.";article.append(previewNote);
     if(item.status==="pending"){
       const actions=document.createElement("div");actions.className="actions";
       const approve=document.createElement("button");approve.className="btn";approve.textContent="Approve revised schedule";
@@ -102,7 +131,7 @@ h1{font-size:24px;margin:0;color:#0f62fe}p{color:#64748b;margin:7px 0 0}.btn{bor
     if(decision==="reject"){reason=prompt("Enter the reason for rejecting this request (at least 5 characters):")||"";if(reason.trim().length<5){show("A rejection reason of at least 5 characters is required.",true);return}}
     else if(!confirm("Approve the new repayment schedule? Paid instalments remain unchanged and the outstanding balance is re-scheduled."))return;
     button.disabled=true;
-    try{await api("/api/admin/repayment-change-requests/"+encodeURIComponent(item.id)+"/decision",{method:"POST",body:JSON.stringify({decision,reason})});show("Request "+decision+"d successfully.");await load();}
+    try{await api("/api/admin/repayment-change-requests/"+encodeURIComponent(item.id)+"/decision",{method:"POST",body:JSON.stringify({decision,reason})});show("Request "+(decision==="approve"?"approved":"rejected")+" successfully.");await load();}
     catch(error){show(error.message,true);button.disabled=false;}
   }
   async function load(){
