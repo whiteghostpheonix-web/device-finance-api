@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Signal Electronics — Repayment Reviews</title>
+<style>
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#172033;background:#f5f6f8;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0;min-width:320px}.shell{max-width:1240px;margin:0 auto;padding:28px 20px 56px}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+h1{font-size:24px;margin:0;color:#0f62fe}p{color:#64748b;margin:7px 0 0}.btn{border:0;border-radius:9px;padding:10px 15px;font:inherit;font-weight:650;cursor:pointer;background:#0f62fe;color:#fff}.btn:disabled{opacity:.55;cursor:wait}.btn.secondary{background:#e8eefc;color:#174ea6}.btn.danger{background:#b42318}
+.panel{background:#fff;border:1px solid #e3e8ef;border-radius:14px;padding:18px;box-shadow:0 4px 18px #1720330a;margin-bottom:16px}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.toolbar select,.toolbar input{padding:10px 12px;border:1px solid #d7deea;border-radius:9px;font:inherit;background:#fff}
+.notice{padding:12px 14px;border-radius:9px;background:#eef4ff;color:#174ea6;margin:12px 0}.error{background:#fff0ef;color:#a1261c}.muted{color:#64748b;font-size:13px}
+.request{border:1px solid #e4e9f0;border-radius:12px;padding:16px;margin:12px 0}.request-top{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.request h2{font-size:17px;margin:0 0 5px}.status{display:inline-block;border-radius:30px;padding:5px 10px;background:#eef2f7;color:#475569;font-size:12px;font-weight:700}
+.status.pending{background:#fff4dc;color:#8a5200}.status.approved{background:#e6f6ec;color:#176b3a}.status.rejected{background:#fff0ef;color:#a1261c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:15px 0}
+.metric{background:#f8fafc;border-radius:9px;padding:10px 12px}.metric small{display:block;color:#64748b;margin-bottom:4px}.metric strong{font-size:14px}
+.reason{white-space:pre-wrap;background:#f8fafc;padding:12px;border-radius:9px;margin:10px 0}
+.schedule{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}.schedule th,.schedule td{text-align:left;padding:8px;border-bottom:1px solid #edf0f4}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.empty{padding:30px;text-align:center;color:#64748b}.hidden{display:none!important}
+@media(max-width:600px){.shell{padding:18px 12px 40px}.panel{padding:13px}.schedule{font-size:12px}}
+</style>
+</head>
+<body>
+<main class="shell">
+<header><div><h1>Repayment change reviews</h1><p>Review customer requests without changing payments already received.</p></div><button class="btn" id="refresh">Refresh requests</button></header>
+<section class="panel">
+<div class="toolbar"><label for="filter">Status</label><select id="filter"><option value="all">All requests</option><option value="pending">Pending review</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select><span class="muted" id="count"></span></div>
+<div id="message" class="notice hidden" role="status"></div>
+<div id="requests"><div class="empty">Loading repayment requests…</div></div>
+</section>
+</main>
+<script>
+(() => {
+  const API = "https://device-finance-api.whiteghostpheonix.workers.dev";
+  const $ = id => document.getElementById(id);
+  const money = value => "UGX " + Number(value || 0).toLocaleString("en-UG");
+  const escapeText = value => String(value ?? "");
+  let requests = [];
+  function show(message, error=false) {
+    const node=$("message"); node.textContent=message; node.classList.remove("hidden","error");
+    if(error) node.classList.add("error");
+  }
+  function token() { return localStorage.getItem("admin_token") || ""; }
+  async function api(path, options={}) {
+    const headers = new Headers(options.headers || {});
+    headers.set("Authorization","Bearer "+token());
+    if(options.body) headers.set("Content-Type","application/json");
+    const response=await fetch(API+path,{...options,headers});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok) throw new Error(data.error || "Request failed ("+response.status+")");
+    return data;
+  }
+  function renderSchedule(rows) {
+    if(!Array.isArray(rows)||!rows.length) return '<p class="muted">No schedule snapshot supplied.</p>';
+    const table=document.createElement("table"); table.className="schedule";
+    const head=document.createElement("thead"),hr=document.createElement("tr");
+    ["Instalment","Due date","Amount due","Paid","Status"].forEach(label=>{const th=document.createElement("th");th.textContent=label;hr.append(th)});
+    head.append(hr);table.append(head);
+    const body=document.createElement("tbody");
+    rows.forEach(row=>{const tr=document.createElement("tr");[row.installment_number,row.due_date,money(row.amount_due_ugx),money(row.amount_paid_ugx),row.status].forEach(value=>{const td=document.createElement("td");td.textContent=escapeText(value);tr.append(td)});body.append(tr)});
+    table.append(body);return table;
+  }
+  function card(item) {
+    const article=document.createElement("article");article.className="request";
+    const top=document.createElement("div");top.className="request-top";
+    const identity=document.createElement("div");
+    const title=document.createElement("h2");title.textContent=(item.customer_name||item.kyc_customer_name||"Customer")+" · "+(item.device_imei||"Device");
+    const meta=document.createElement("div");meta.className="muted";meta.textContent="Request "+item.id+" · "+new Date(item.created_at).toLocaleString();
+    identity.append(title,meta);
+    const badge=document.createElement("span");badge.className="status "+item.status;badge.textContent=item.status;
+    top.append(identity,badge);article.append(top);
+    const metrics=document.createElement("div");metrics.className="grid";
+    const values=[
+      ["Customer phone",item.customer_phone||"—"],
+      ["Retailer",item.retailer_email||"—"],
+      ["Requested frequency",item.requested_frequency||"—"],
+      ["Requested instalments",item.requested_installment_count],
+      ["Outstanding at request",money(item.outstanding_balance_ugx)],
+      ["First requested due date",item.requested_first_due_date||"—"]
+    ];
+    values.forEach(([label,value])=>{const box=document.createElement("div");box.className="metric";const small=document.createElement("small");small.textContent=label;const strong=document.createElement("strong");strong.textContent=escapeText(value);box.append(small,strong);metrics.append(box)});
+    article.append(metrics);
+    const reason=document.createElement("div");reason.className="reason";reason.textContent=item.reason||"No reason supplied";article.append(reason);
+    let snapshot=[];try{snapshot=JSON.parse(item.schedule_snapshot_json||"[]")}catch{}
+    const snapshotTitle=document.createElement("strong");snapshotTitle.textContent="Original unpaid schedule snapshot";article.append(snapshotTitle);
+    const schedule=renderSchedule(snapshot);if(schedule instanceof Node)article.append(schedule);else{const p=document.createElement("div");p.innerHTML=schedule;article.append(p)}
+    if(item.status==="pending"){
+      const actions=document.createElement("div");actions.className="actions";
+      const approve=document.createElement("button");approve.className="btn";approve.textContent="Approve revised schedule";
+      approve.addEventListener("click",()=>decide(item,"approve",approve,actions));
+      const reject=document.createElement("button");reject.className="btn danger";reject.textContent="Reject request";
+      reject.addEventListener("click",()=>decide(item,"reject",reject,actions));
+      actions.append(approve,reject);article.append(actions);
+    } else {
+      const decision=document.createElement("p");decision.className="muted";decision.textContent=(item.reviewed_by?"Reviewed by "+item.reviewed_by:"Reviewed")+(item.reviewed_at?" · "+new Date(item.reviewed_at).toLocaleString():"")+(item.decision_reason?" · "+item.decision_reason:"");article.append(decision);
+    }
+    return article;
+  }
+  async function decide(item,decision,button,actions){
+    let reason="";
+    if(decision==="reject"){reason=prompt("Enter the reason for rejecting this request (at least 5 characters):")||"";if(reason.trim().length<5){show("A rejection reason of at least 5 characters is required.",true);return}}
+    else if(!confirm("Approve the new repayment schedule? Paid instalments remain unchanged and the outstanding balance is re-scheduled."))return;
+    button.disabled=true;
+    try{await api("/api/admin/repayment-change-requests/"+encodeURIComponent(item.id)+"/decision",{method:"POST",body:JSON.stringify({decision,reason})});show("Request "+decision+"d successfully.");await load();}
+    catch(error){show(error.message,true);button.disabled=false;}
+  }
+  async function load(){
+    $("requests").innerHTML='<div class="empty">Loading repayment requests…</div>';
+    try{
+      if(!token()) throw new Error("Your admin session is missing. Sign in at the Super Admin portal, then open this review page again.");
+      const data=await api("/api/admin/repayment-change-requests");
+      requests=Array.isArray(data.requests)?data.requests:[];
+      draw();
+    }catch(error){$("requests").innerHTML="";show(error.message,true);$("count").textContent="";}
+  }
+  function draw(){
+    const filter=$("filter").value,visible=requests.filter(x=>filter==="all"||x.status===filter);
+    $("count").textContent=visible.length+" request(s)";
+    const root=$("requests");root.innerHTML="";
+    if(!visible.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="No repayment-change requests in this status.";root.append(empty);return}
+    visible.forEach(item=>root.append(card(item)));
+  }
+  $("refresh").addEventListener("click",load);$("filter").addEventListener("change",draw);load();
+})();
+</script>
+</body>
+</html>
