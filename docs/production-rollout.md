@@ -38,3 +38,9 @@ Baseline verified: 2026-12-14. This is a deployment checklist, not authorization
 - Keep the current live ROHOPay API key and webhook secret untouched.
 - Do not add new guarantor NIN form fields; retain the agreed guarantor name, contact, and relationship fields.
 - Preserve the current portal styles, forms, live scanners, and navigation; all additions must be additive.
+
+## Separate follow-on work not included in this release batch
+
+- Web push registration for the Admin and Retailer browser portals is not yet complete. The API-side FCM sender/token endpoints exist, but no Firebase Web app configuration or VAPID public key was found in the portal source. Do not claim browser push notifications are active until those values are supplied and registration is tested.
+- A separate Admin mobile app, a separate Retailer mobile app, and the multilingual text/voice assistant are not part of these three draft PRs. They must be built as separate additive projects and must not be allowed to approve payments, change balances, or unlock devices.
+- SMS delivery is not configured; no SMS provider credentials or route were changed.
