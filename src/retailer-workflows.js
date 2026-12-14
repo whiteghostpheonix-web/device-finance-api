@@ -253,9 +253,16 @@ export async function handleRetailerWorkflowRoute(request,env) {
     return reply({ok:true,push_registered:true},200,origin);
    }
    if(path==='/api/retailer/profile'&&method==='GET'){
-    const row=await env.DB.prepare('SELECT email,name,phone,region,photo_url,nin,nin_verified,id_front_url,id_back_url,org_id FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
+    const row=await env.DB.prepare('SELECT email,name,phone,region,address,occupation,photo_url,nin,nin_verified,id_front_url,id_back_url,org_id FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
     if(!row)return reply({error:'Retailer profile not found'},404,origin);
-    return reply({profile:{email:row.email,name:row.name,phone:row.phone,region:row.region,photo_url:await retailerProfilePhotoDataUrl(env,row.photo_url),kyc_locked:Number(row.nin_verified)===1,kyc_verified:Number(row.nin_verified)===1}},200,origin);
+    return reply({profile:{
+      email:row.email,name:row.name,phone:row.phone,region:row.region,address:row.address||'',
+      occupation:row.occupation||'',nin:row.nin||'',nin_verified:Number(row.nin_verified)===1,
+      id_front_url:await retailerProfilePhotoDataUrl(env,row.id_front_url),
+      id_back_url:await retailerProfilePhotoDataUrl(env,row.id_back_url),
+      photo_url:await retailerProfilePhotoDataUrl(env,row.photo_url),
+      kyc_locked:Number(row.nin_verified)===1,kyc_verified:Number(row.nin_verified)===1
+    }},200,origin);
    }
    if(path==='/api/retailer/profile'&&method==='PUT'){
     const b=await body(request),row=await env.DB.prepare('SELECT email,photo_url FROM resellers WHERE lower(email)=? AND org_id=?').bind(email,orgId).first();
