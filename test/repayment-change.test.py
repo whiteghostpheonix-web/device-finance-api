@@ -48,6 +48,7 @@ class RepaymentChangeTests(unittest.TestCase):
             (max_no + i + 1, f"2027-03-{i+1:02d}", base + (1 if i < remainder else 0))
             for i in range(count)
         ]
+        self.db.commit()
         self.db.execute("BEGIN")
         first = self.db.execute(
             "UPDATE repayment_change_requests SET status='applying' WHERE id=? AND status='pending' "
