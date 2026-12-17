@@ -23,7 +23,7 @@ test('sandbox collections are sent only to the RohoPay sandbox host', async () =
   const originalFetch = globalThis.fetch;
   let calledUrl = '';
   let calledOptions;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = (url, options) => {
     calledUrl = String(url);
     calledOptions = options;
     return mockProviderResponse();
@@ -49,7 +49,7 @@ test('sandbox collections are sent only to the RohoPay sandbox host', async () =
 test('live collections remain on the production host', async () => {
   const originalFetch = globalThis.fetch;
   let calledUrl = '';
-  globalThis.fetch = async url => {
+  globalThis.fetch = url => {
     calledUrl = String(url);
     return mockProviderResponse();
   };
@@ -68,7 +68,7 @@ test('live collections remain on the production host', async () => {
 test('sandbox refuses a live credential before making a network request', async () => {
   const originalFetch = globalThis.fetch;
   let called = false;
-  globalThis.fetch = async () => { called = true; return mockProviderResponse(); };
+  globalThis.fetch = () => { called = true; return mockProviderResponse(); };
   try {
     await assert.rejects(
       collectPayment({
