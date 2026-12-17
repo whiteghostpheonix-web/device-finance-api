@@ -1161,6 +1161,39 @@ body { color: #14243b !important; background: #f3f6fb !important; background-ima
 #phone-group { border-top-color: #edf1f6 !important; }
 #phone-group .label { color: #10233f !important; }
 
+
+/* TakeNow-inspired customer checkout: clean white + Signal blue */
+body { background:#f4f7fc !important; background-image:none !important; color:#14243b !important; }
+.overlay { display:none !important; }
+.header { padding:30px 20px 22px !important; }
+.header h1 { font-size:24px !important; letter-spacing:-.6px !important; }
+.header p { letter-spacing:1.4px !important; }
+.container { max-width:460px !important; padding:0 16px 34px !important; }
+.glass-card { border-radius:22px !important; padding:22px !important; margin-bottom:16px !important; box-shadow:0 12px 32px rgba(26,55,99,.075) !important; }
+.label { font-size:11px !important; letter-spacing:1.1px !important; }
+.balance { font-size:clamp(30px,8vw,40px) !important; letter-spacing:-1.2px !important; }
+.deposit-box { border-radius:14px !important; padding:15px 16px !important; }
+.progress-wrap { font-size:13px !important; line-height:1.7 !important; }
+#pay-options > .label { color:#52647c !important; margin-bottom:14px !important; }
+.mode-btn { position:relative !important; padding:17px 18px !important; margin-bottom:10px !important; border-radius:15px !important; text-align:left !important; min-height:74px !important; }
+.mode-btn::after { content:'›'; position:absolute; right:18px; top:50%; transform:translateY(-50%); font-size:24px; color:#8da5c5; }
+.mode-btn.selected { border:1.5px solid #2563eb !important; background:#f1f6ff !important; box-shadow:0 0 0 3px rgba(37,99,235,.08) !important; }
+.mode-btn.selected::after { content:'✓'; color:#1d5fd0; font-size:17px; font-weight:800; }
+.mode-btn strong { font-size:15px !important; padding-right:22px !important; }
+.mode-btn span { display:block !important; padding-right:22px !important; line-height:1.45 !important; }
+.input-group { margin-top:18px !important; }
+#phone-group { border-top:1px solid #e8eef6 !important; padding-top:20px !important; margin-top:20px !important; }
+#phone-group .label { color:#243b5a !important; }
+.input-field { min-height:56px !important; border-radius:13px !important; padding:15px 16px !important; font-size:18px !important; text-align:left !important; letter-spacing:.3px !important; }
+.input-field:focus { outline:3px solid rgba(37,99,235,.10) !important; }
+.hint { font-size:12px !important; }
+.pay-btn { min-height:56px !important; border-radius:14px !important; margin-top:22px !important; font-size:16px !important; letter-spacing:.1px !important; background:#1d5fd0 !important; box-shadow:0 8px 18px rgba(29,95,208,.2) !important; }
+.pay-btn:hover { background:#174fae !important; }
+.help-card { padding:18px !important; }
+.help-phone { border-radius:12px !important; padding:12px 18px !important; }
+@media (max-width:380px) { .header { padding-top:22px !important; } .glass-card { padding:18px !important; } .balance { font-size:29px !important; } }
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.01ms !important; transition-duration:.01ms !important; } }
+
 </style>
 </head>
 <body>
@@ -1788,6 +1821,26 @@ p { color: #94a3b8; line-height: 1.6; font-size: 15px; margin: 0 0 20px; }
 .phone { font-weight: 600; color: #fff; }
 .btn { display: inline-block; padding: 16px 30px; background: #3b82f6; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 700; width: 100%; border: none; font-size: 16px; }
 .btn-outline { background: transparent; border: 1px solid rgba(255,255,255,0.2); color: #94a3b8; }
+
+/* Unified blue-and-white mobile-money confirmation experience */
+body { background:#f3f7fd !important; color:#14243b !important; overflow:auto !important; }
+.state-container { max-width:430px !important; background:#fff !important; border:1px solid #e4ebf5 !important; border-radius:24px !important; padding:30px 24px !important; box-shadow:0 18px 48px rgba(25,55,100,.10) !important; }
+h1 { color:#142b4b !important; font-size:25px !important; letter-spacing:-.6px !important; }
+p { color:#65758d !important; }
+.phone { color:#1b5fc9 !important; }
+.pulse-ring { background:#eaf2ff !important; color:#1d5fd0 !important; box-shadow:inset 0 0 0 1px #d7e6ff !important; }
+.pulse-ring::before { background:#8db7fa !important; opacity:.35 !important; }
+.amount-card { background:#f4f8ff !important; border:1px solid #dce8fa !important; border-radius:16px !important; margin-bottom:22px !important; }
+.amount-card p { color:#73839a !important; }
+.amount { color:#185bc3 !important; font-size:34px !important; }
+.btn { min-height:54px !important; display:flex !important; align-items:center !important; justify-content:center !important; border-radius:13px !important; background:#1d5fd0 !important; box-shadow:0 8px 18px rgba(29,95,208,.16) !important; }
+.btn-outline { color:#31557f !important; background:#f6f9fe !important; border:1px solid #dce6f3 !important; box-shadow:none !important; }
+.success .big-icon { color:#15966b !important; }
+.error .big-icon { color:#dc4545 !important; }
+#state-error .btn { background:#1d5fd0 !important; }
+@media (max-width:380px) { .state-container { padding:24px 18px !important; } .amount { font-size:30px !important; } }
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.01ms !important; transition-duration:.01ms !important; } }
+
 </style>
 </head>
 <body>
