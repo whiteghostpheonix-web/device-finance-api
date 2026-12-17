@@ -773,8 +773,11 @@ export default {
       if (enrollmentTokenMatch && request.method === 'POST') {
         const imei = decodeURIComponent(enrollmentTokenMatch[1]);
         const orgId = requestAdmin?.org_id || 'org-signal-electronics';
-        const exists = await env.DB.prepare('SELECT imei FROM devices WHERE imei = ? AND org_id = ?').bind(imei, orgId).first();
+        const exists = await env.DB.prepare('SELECT imei, enrollment_status FROM devices WHERE imei = ? AND org_id = ?').bind(imei, orgId).first();
         if (!exists) return json({ error: 'Device not found' }, 404);
+        if (String(exists.enrollment_status || '').toLowerCase() === 'enrolled') return json({ error: 'Device is already enrolled. Do not rotate its credential unless it has been factory-reset and re-enrollment is intended.' }, 409);
+        const assignedPlan = await env.DB.prepare(`SELECT COUNT(*) AS total FROM schedules s JOIN payment_plans p ON p.id=s.plan_id AND p.org_id=s.org_id WHERE s.device_imei=? AND s.org_id=?`).bind(imei, orgId).first();
+        if (!Number(assignedPlan?.total || 0)) return json({ error: 'An approved payment plan and instalment schedule must be assigned before DPC provisioning.' }, 409);
         const enrollmentToken = makeSecret();
         const enrollmentExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
         await env.DB.prepare("UPDATE devices SET enrollment_token_hash = ?, enrollment_expires_at = ?, dpc_token_hash = NULL, enrollment_status = 'pending' WHERE imei = ? AND org_id = ?")
