@@ -889,7 +889,7 @@ export default {
         try {
           const commissionUpdate = await env.DB.prepare(
             `UPDATE retailer_device_commissions SET provisioned_at = CURRENT_TIMESTAMP, status = 'earned'
-             WHERE device_imei = ? AND org_id = ? AND provisioned_at IS NULL AND status = 'pending'`
+             WHERE device_imei = ? AND org_id = ? AND provisioned_at IS NULL AND status = 'earned'`
           ).bind(imei, device.org_id).run();
           if (commissionUpdate.meta?.changes) {
             const commission = await env.DB.prepare(
