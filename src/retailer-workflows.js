@@ -10,7 +10,6 @@ const ORIGINS = new Set([
   'http://localhost:5173', 'http://localhost:3000',
 ]);
 const OTP_MINUTES = 10;
-const SESSION_HOURS = 12;
 const emailOf = v => String(v || '').trim().toLowerCase();
 const uuid = () => crypto.randomUUID();
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
@@ -345,8 +344,7 @@ export async function handleRetailerWorkflowRoute(request,env) {
     const commissions=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND provisioned_at IS NOT NULL AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
     const w=await env.DB.prepare('SELECT * FROM retailer_withdrawals WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC').bind(email,orgId).all();
     const reserved=(w.results||[]).filter(x=>['pending','approved','paid'].includes(x.status)).reduce((s,x)=>s+Number(x.amount_ugx),0);
-    const earned=Number(commissions?.earned||0);const paid=(w.results||[]).filter(x=>x.status==='paid').reduce((s,x)=>s+Number(x.amount_ugx),0);
-    const commissionsRows=await env.DB.prepare('SELECT * FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC').bind(email,orgId).all();
+    const earned=Number(commissions?.earned||0);    const commissionsRows=await env.DB.prepare('SELECT * FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC').bind(email,orgId).all();
     return reply({earned_ugx:earned,withdrawn_or_reserved_ugx:reserved,available_ugx:Math.max(0,earned-reserved),withdrawals:w.results||[],commissions:commissionsRows.results||[]},200,origin);
    }
    if(path==='/api/retailer/withdrawals'&&method==='POST'){
