@@ -71,51 +71,37 @@ export async function collectPayment(env, { phone, amount, currency = "UGX", des
   };
 }
 
-function decodeRohoSignature(value) {
-  const trimmed = String(value || '').trim();
-  if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
-    const bytes = new Uint8Array(trimmed.length / 2);
-    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
-    return bytes;
-  }
-  const binary = atob(trimmed);
-  return Uint8Array.from(binary, character => character.charCodeAt(0));
-}
-
+/**
+ * RohoPay SDK 1.1.3 documents X-RohoPay-Signature as:
+ *   sha256=<hex HMAC-SHA256 of the exact raw request body>
+ * Do not accept timestamped or unsigned legacy variants: they are not part
+ * of the documented contract for this merchant integration.
+ */
 export async function verifyRohoWebhook(env, rawBody, signature) {
   const secret = env.ROHOPAY_WEBHOOK_SECRET;
   const header = String(signature || '').trim();
-  if (!secret || !header) return false;
+  if (!secret || !/^sha256=[0-9a-f]{64}$/i.test(header)) return false;
 
   try {
-    let signatureValue = header;
-    let timestamp;
-    // Official SDK formats: t=<unix>,v=<hex|base64>; sha256=<hex>; or raw hex/base64.
-    if (header.includes('t=') && header.includes('v=')) {
-      for (const part of header.split(',')) {
-        const [key, ...rest] = part.trim().split('=');
-        const value = rest.join('=');
-        if (key === 't') timestamp = Number.parseInt(value, 10);
-        if (key === 'v') signatureValue = value;
-      }
-      if (!signatureValue || signatureValue === header) return false;
-      if (Number.isFinite(timestamp)) {
-        const now = Math.floor(Date.now() / 1000);
-        if (now - timestamp > 300 || timestamp > now + 300) return false;
-      }
-    } else if (header.startsWith('sha256=')) {
-      signatureValue = header.slice('sha256='.length);
-    }
-
-    const supplied = decodeRohoSignature(signatureValue);
-    const encoder = new TextEncoder();
+    const supplied = header.slice('sha256='.length).toLowerCase();
     const key = await crypto.subtle.importKey(
-      'raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
     );
-    const expected = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody)));
+    const digest = new Uint8Array(await crypto.subtle.sign(
+      'HMAC',
+      key,
+      new TextEncoder().encode(rawBody),
+    ));
+    const expected = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
     if (supplied.length !== expected.length) return false;
     let mismatch = 0;
-    for (let i = 0; i < supplied.length; i++) mismatch |= supplied[i] ^ expected[i];
+    for (let i = 0; i < expected.length; i++) {
+      mismatch |= expected.charCodeAt(i) ^ supplied.charCodeAt(i);
+    }
     return mismatch === 0;
   } catch (_) {
     return false;
