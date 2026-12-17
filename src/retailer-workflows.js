@@ -189,7 +189,7 @@ async function requestApplicationDeposit(env,application,origin) {
 export async function handleRetailerWorkflowRoute(request,env) {
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/',method=request.method,origin=request.headers.get('Origin')||'';
  const retailerPath=path.startsWith('/api/retailer/');
- const adminPath=path.startsWith('/api/admin/retailer/');
+ const adminPath=path.startsWith('/api/admin/retailer/')||path==='/api/admin/payments';
  if(!retailerPath&&!adminPath)return null;
  try {
   await ensureSchema(env);
@@ -340,6 +340,28 @@ export async function handleRetailerWorkflowRoute(request,env) {
       commission:{rate_percent:a.commission_rate_percent,commission_amount_ugx:a.estimated_commission_ugx}})),200,origin);
    }
    if(path==='/api/retailer/notifications'&&method==='GET'){const q=await env.DB.prepare('SELECT * FROM retailer_notifications WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC LIMIT 100').bind(email,orgId).all();return reply(q.results||[],200,origin);}
+   if(path==='/api/retailer/payments'&&method==='GET'){
+    const summary=await env.DB.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN t.status='completed' THEN t.amount_ugx ELSE 0 END),0) collected_ugx,
+      COALESCE(SUM(CASE WHEN t.status IN ('pending','processing') THEN t.amount_ugx ELSE 0 END),0) pending_ugx,
+      COALESCE(SUM(CASE WHEN t.status IN ('failed','cancelled','rejected') THEN t.amount_ugx ELSE 0 END),0) failed_ugx,
+      SUM(CASE WHEN t.status='completed' THEN 1 ELSE 0 END) completed_count,
+      SUM(CASE WHEN t.status IN ('pending','processing') THEN 1 ELSE 0 END) pending_count
+      FROM transactions t JOIN devices d ON d.imei=t.device_imei AND d.org_id=t.org_id
+      WHERE d.reseller_email=? AND d.org_id=?`).bind(email,orgId).first();
+    const devices=await env.DB.prepare(`SELECT d.imei,d.customer_name,d.customer_phone,d.model,d.manufacturer,
+      COALESCE(SUM(CASE WHEN s.status<>'superseded' THEN s.amount_due_ugx ELSE 0 END),0) total_due_ugx,
+      COALESCE(SUM(CASE WHEN s.status<>'superseded' THEN s.amount_paid_ugx ELSE 0 END),0) paid_ugx,
+      COALESCE(SUM(CASE WHEN s.status IN ('pending','overdue') THEN MAX(0,s.amount_due_ugx-COALESCE(s.amount_paid_ugx,0)) ELSE 0 END),0) outstanding_ugx,
+      MIN(CASE WHEN s.status IN ('pending','overdue') AND s.amount_due_ugx>COALESCE(s.amount_paid_ugx,0) THEN s.due_date END) next_due_date
+      FROM devices d LEFT JOIN schedules s ON s.device_imei=d.imei AND s.org_id=d.org_id
+      WHERE d.reseller_email=? AND d.org_id=? GROUP BY d.imei ORDER BY d.created_at DESC LIMIT 200`).bind(email,orgId).all();
+    const payments=await env.DB.prepare(`SELECT t.id,t.device_imei,t.amount_ugx,t.payment_method,t.reference,t.status,t.provider,t.provider_tx_id,
+      t.paid_at,t.updated_at,d.customer_name,d.customer_phone
+      FROM transactions t JOIN devices d ON d.imei=t.device_imei AND d.org_id=t.org_id
+      WHERE d.reseller_email=? AND d.org_id=? ORDER BY COALESCE(t.updated_at,t.paid_at) DESC LIMIT 200`).bind(email,orgId).all();
+    return reply({summary:summary||{},devices:devices.results||[],payments:payments.results||[]},200,origin);
+   }
    if(path==='/api/retailer/withdrawals'&&method==='GET'){
     const commissions=await env.DB.prepare("SELECT COALESCE(SUM(commission_amount_ugx),0) earned FROM retailer_device_commissions WHERE retailer_email=? AND org_id=? AND provisioned_at IS NOT NULL AND status IN ('earned','reserved','paid')").bind(email,orgId).first();
     const w=await env.DB.prepare('SELECT * FROM retailer_withdrawals WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC').bind(email,orgId).all();
@@ -358,6 +380,37 @@ export async function handleRetailerWorkflowRoute(request,env) {
    return reply({error:'Retailer endpoint not found'},404,origin);
   }
   const admin=await getRequestAdmin(request,env);if(!admin)return reply({error:'Unauthorized'},401,origin);if(admin.role!=='SUPER_ADMIN'&&!admin.org_id)return reply({error:'Organization context required'},403,origin);const orgFilter=admin.role==='SUPER_ADMIN';
+  if(path==='/api/admin/payments'&&method==='GET'){
+   const selectedOrg=admin.role==='SUPER_ADMIN'?(cleanText(url.searchParams.get('org_id'),128)||null):admin.org_id;
+   const status=cleanText(url.searchParams.get('status'),24),from=cleanText(url.searchParams.get('from'),10),to=cleanText(url.searchParams.get('to'),10);
+   if(status&&!['pending','processing','completed','failed','cancelled','rejected'].includes(status))bad('Invalid payment status filter');
+   if(from&&!/^\\d{4}-\\d{2}-\\d{2}$/.test(from))bad('Invalid start date');
+   if(to&&!/^\\d{4}-\\d{2}-\\d{2}$/.test(to))bad('Invalid end date');
+   const limit=Math.min(250,Math.max(1,Number(url.searchParams.get('limit'))||100));
+   const [summary,rows,outstanding]=await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) total_count,
+     SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed_count,
+     SUM(CASE WHEN status IN ('pending','processing') THEN 1 ELSE 0 END) pending_count,
+     SUM(CASE WHEN status IN ('failed','cancelled','rejected') THEN 1 ELSE 0 END) failed_count,
+     COALESCE(SUM(CASE WHEN status='completed' THEN amount_ugx ELSE 0 END),0) collected_ugx,
+     COALESCE(SUM(CASE WHEN status IN ('pending','processing') THEN amount_ugx ELSE 0 END),0) pending_ugx,
+     COALESCE(SUM(CASE WHEN status IN ('failed','cancelled','rejected') THEN amount_ugx ELSE 0 END),0) failed_ugx
+     FROM transactions WHERE (? IS NULL OR org_id=?) AND (?='' OR status=?) AND (?='' OR date(paid_at)>=date(?)) AND (?='' OR date(paid_at)<=date(?))`).bind(selectedOrg,selectedOrg,status,status,from,from,to,to).first(),
+    env.DB.prepare(`SELECT t.id,t.device_imei,t.schedule_id,t.amount_ugx,t.payment_method,t.reference,t.status,t.provider,t.provider_tx_id,
+      t.fee_amount,t.net_amount,t.paid_at,t.updated_at,t.org_id,d.customer_name,d.customer_phone,d.reseller_email,
+      s.installment_number,s.due_date,rc.retailer_email AS commission_retailer
+      FROM transactions t
+      LEFT JOIN devices d ON d.imei=t.device_imei AND d.org_id=t.org_id
+      LEFT JOIN schedules s ON s.id=t.schedule_id AND s.org_id=t.org_id
+      LEFT JOIN retailer_device_commissions rc ON rc.device_imei=t.device_imei AND rc.org_id=t.org_id
+      WHERE (? IS NULL OR t.org_id=?) AND (?='' OR t.status=?) AND (?='' OR date(t.paid_at)>=date(?)) AND (?='' OR date(t.paid_at)<=date(?))
+      ORDER BY COALESCE(t.updated_at,t.paid_at) DESC,t.id DESC LIMIT ?`).bind(selectedOrg,selectedOrg,status,status,from,from,to,to,limit).all(),
+    env.DB.prepare(`SELECT COALESCE(SUM(MAX(0,amount_due_ugx-COALESCE(amount_paid_ugx,0))),0) outstanding_ugx,
+      SUM(CASE WHEN status='overdue' THEN 1 ELSE 0 END) overdue_installments
+      FROM schedules WHERE (? IS NULL OR org_id=?) AND status IN ('pending','overdue')`).bind(selectedOrg,selectedOrg).first()
+   ]);
+   return reply({summary:{...(summary||{}),outstanding_ugx:Number(outstanding?.outstanding_ugx||0),overdue_installments:Number(outstanding?.overdue_installments||0)},payments:rows.results||[],filters:{status,from,to,org_id:selectedOrg},limit},200,origin);
+  }
   if(path==='/api/admin/retailer/media'&&method==='GET'){
    const appId=cleanText(url.searchParams.get('application_id'),80),key=cleanText(url.searchParams.get('key'),300);
    if(!appId||!key.startsWith(`retailer-kyc/${appId}/`))bad('Invalid KYC media reference',400);
