@@ -22,7 +22,7 @@ function pemToArrayBuffer(pem) {
   return bytes.buffer;
 }
 
-async function importPrivateKey(pem) {
+function importPrivateKey(pem) {
   return crypto.subtle.importKey(
     'pkcs8',
     pemToArrayBuffer(pem),
