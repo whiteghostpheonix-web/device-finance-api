@@ -713,7 +713,7 @@ export default {
         try {
           const parsed = JSON.parse(device.allowed_apps || '[]');
           if (Array.isArray(parsed)) packages = parsed.filter(x => typeof x === 'string');
-        } catch (_) {}
+        } catch (_) { /* Malformed persisted JSON falls back to the safe empty configuration. */ }
         return json({ success: true, packages });
       }
       if (whitelistMatch && request.method === 'PUT') {
