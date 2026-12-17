@@ -30,13 +30,17 @@ jobs:
           node-version: "22"
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-      - name: Validate required deployment credential
-        run: test -n "$CLOUDFLARE_API_TOKEN"
       - name: Deploy API Worker
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
         run: npx wrangler deploy --config wrangler.toml
       - name: Apply pending production D1 migrations
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
         run: npx wrangler d1 migrations apply device-finance-db --remote --config wrangler.toml
       - name: Verify production API
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
         run: |
           curl --fail --silent --show-error https://device-finance-api.whiteghostpheonix.workers.dev/health
           curl --fail --silent --show-error https://device-finance-api.whiteghostpheonix.workers.dev/api/apk/latest
+      - name: Deployment skipped because GitHub has no Cloudflare token
+        if: ${{ env.CLOUDFLARE_API_TOKEN == '' }}
+        run: echo "::warning::API was not deployed by GitHub Actions. Use the connected Cloudflare deployment or configure the CLOUDFLARE_API_TOKEN repository secret."
