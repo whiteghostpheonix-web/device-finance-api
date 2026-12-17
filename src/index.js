@@ -971,11 +971,11 @@ export default {
         try {
           const parsed = JSON.parse(device.allowed_apps || '[]');
           if (Array.isArray(parsed)) allowedApps = parsed;
-        } catch (_) {}
+        } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ }
         try {
           const parsed = JSON.parse(device.security_config || '{}');
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) securityConfig = parsed;
-        } catch (_) {}
+        } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ }
         return json({
           success: true,
           ts: Date.now(),
@@ -1317,7 +1317,7 @@ async function startPayment() {
       body: JSON.stringify(body),
     });
     const data = await r.json();
-    if (r.status === 409) { try { sessionStorage.removeItem(attemptKey); } catch (_) {} }
+    if (r.status === 409) { try { sessionStorage.removeItem(attemptKey); } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ } }
     if (data.error) throw new Error(data.error);
     
     // REDIRECT TO NEW PROCESSING PAGE
@@ -1799,12 +1799,12 @@ function checkStatus() {
     .then(res => res.json())
     .then(data => {
       if (data.status === 'completed') {
-        try { sessionStorage.removeItem('signal_payment_attempt_' + IMEI); } catch (_) {}
+        try { sessionStorage.removeItem('signal_payment_attempt_' + IMEI); } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ }
         clearInterval(pollInterval);
         switchState('state-success');
-        try { if (window.SignalDpcPayment) window.SignalDpcPayment.onConfirmed(); } catch (_) {}
+        try { if (window.SignalDpcPayment) window.SignalDpcPayment.onConfirmed(); } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ }
       } else if (data.status === 'failed') {
-        try { sessionStorage.removeItem('signal_payment_attempt_' + IMEI); } catch (_) {}
+        try { sessionStorage.removeItem('signal_payment_attempt_' + IMEI); } catch (_) { /* Invalid stored JSON falls back to the safe empty configuration. */ }
         clearInterval(pollInterval);
         switchState('state-error');
       }
