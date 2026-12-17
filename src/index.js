@@ -1882,7 +1882,8 @@ if (REF) {
         const imei = decodeURIComponent(path.split('/')[3]);
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
-        const candidates = ['signal-dpc-v0.3.5.apk', 'signal-dpc-v0.3.4.apk'];
+        if (String(device.enrollment_status || '').toLowerCase() === 'enrolled') return json({ error: 'Device is already enrolled. Do not regenerate its QR unless it has been factory-reset and re-enrollment is intended.' }, 409);
+        const candidates = ['signal-dpc-v0.3.6.apk', 'signal-dpc-v0.3.5.apk', 'signal-dpc-v0.3.4.apk'];
         let apkKey = '', apk = null;
         for (const candidate of candidates) {
           const found = await env.APK_BUCKET.get(candidate);
@@ -1904,7 +1905,6 @@ if (REF) {
           'android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_CHECKSUM': checksumB64,
           'android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED': true,
           'android.app.extra.PROVISIONING_SKIP_ENCRYPTION': false,
-          'android.app.extra.PROVISIONING_SKIP_USER_SETUP': true,
           'android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE': { imei, enrollment_token: enrollmentToken, server_url: url.origin },
         };
         return json({ imei, expires_in: 1800, payload, payload_json: JSON.stringify(payload) });
