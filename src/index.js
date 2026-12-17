@@ -1918,6 +1918,8 @@ if (REF) {
         const device = await env.DB.prepare(`SELECT imei, org_id, enrollment_status FROM devices WHERE imei = ? AND org_id = ?`).bind(imei, orgId).first();
         if (!device) return json({ error: 'Device not found' }, 404);
         if (String(device.enrollment_status || '').toLowerCase() === 'enrolled') return json({ error: 'Device is already enrolled. Do not regenerate its QR unless it has been factory-reset and re-enrollment is intended.' }, 409);
+        const assignedPlan = await env.DB.prepare(`SELECT COUNT(*) AS total FROM schedules s JOIN payment_plans p ON p.id=s.plan_id AND p.org_id=s.org_id WHERE s.device_imei=? AND s.org_id=?`).bind(imei, orgId).first();
+        if (!Number(assignedPlan?.total || 0)) return json({ error: 'An approved payment plan and instalment schedule must be assigned before DPC provisioning.' }, 409);
         const candidates = ['signal-dpc-v0.3.6.apk', 'signal-dpc-v0.3.5.apk', 'signal-dpc-v0.3.4.apk'];
         let apkKey = '', apk = null;
         for (const candidate of candidates) {
