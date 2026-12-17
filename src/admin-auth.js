@@ -133,7 +133,7 @@ export async function getRequestAdmin(request, env) {
   `).bind(await sha256(token)).first();
 }
 
-export function isAdminProtectedPath(path, method) {
+export function isAdminProtectedPath(path, _method) {
   if (path === '/api/admin/push-token' || path === '/api/admin/repayment-change-requests' || path.startsWith('/api/admin/repayment-change-requests/')) return true;
   if (path.startsWith('/api/dashboard/')) return true;
   if (path === '/api/plans' || path.startsWith('/api/plans/')) return true;
@@ -169,7 +169,7 @@ async function sendOtp(env, email, otp) {
     try {
       const parsed = JSON.parse(providerBody);
       providerDetail = [parsed.name, parsed.message].filter(Boolean).join(': ').slice(0, 300);
-    } catch (_) {}
+    } catch (_) { /* Ignore provider error bodies that are not valid JSON. */ }
     throw new Error(`Resend rejected OTP email (HTTP ${result.status}${providerDetail ? `; ${providerDetail}` : ''})`);
   }
 }
