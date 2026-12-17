@@ -58,7 +58,7 @@ async function ensureKycAmendmentsTable(env) {
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_kyc_amendment_authorizations_lookup ON kyc_amendment_authorizations(table_name,entity_id,org_id,used_at,expires_at)').run();
 }
 
-async function scopedDevice(env, admin, imei) {
+function scopedDevice(env, admin, imei) {
   return admin.role === 'SUPER_ADMIN'
     ? env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone, enrollment_status FROM devices WHERE imei = ?').bind(imei).first()
     : env.DB.prepare('SELECT imei, org_id, customer_name, customer_phone, enrollment_status FROM devices WHERE imei = ? AND org_id = ?').bind(imei, admin.org_id).first();
