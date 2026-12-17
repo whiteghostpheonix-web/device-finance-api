@@ -238,6 +238,36 @@ export async function handleAdminRoute(request, env) {
     if (/^[a-f0-9]{64}$/.test(token)) await env.DB.prepare("UPDATE admin_sessions SET revoked_at = datetime('now') WHERE token_hash = ?").bind(await sha256(token)).run();
     return response({ ok: true }, 200, origin);
   }
+  if (path === '/api/admin/organizations' && request.method === 'GET') {
+    const actor = await getRequestAdmin(request, env);
+    if (!actor || actor.role !== 'SUPER_ADMIN') return response({ error: 'Unauthorized' }, 401, origin);
+    const result = await env.DB.prepare(`
+      SELECT o.id,o.name,o.slug,o.status,o.created_at,
+        (SELECT COUNT(*) FROM admins a WHERE a.org_id=o.id) AS admin_count,
+        (SELECT COUNT(*) FROM devices d WHERE d.org_id=o.id) AS device_count
+      FROM organizations o ORDER BY o.created_at
+    `).all();
+    return response({ organizations: result.results || [] }, 200, origin);
+  }
+  if (path === '/api/admin/organizations' && request.method === 'POST') {
+    const actor = await getRequestAdmin(request, env);
+    if (!actor || actor.role !== 'SUPER_ADMIN') return response({ error: 'Unauthorized' }, 401, origin);
+    const body = await readJson(request);
+    const name = String(body.name || '').trim().slice(0, 120);
+    const slug = String(body.slug || '').trim().toLowerCase();
+    if (!name || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return response({ error: 'Enter an organization name and a valid lowercase slug' }, 400, origin);
+    const id = 'org-' + slug;
+    try {
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO organizations(id,name,slug,status,created_by) VALUES(?,?,?,'active',?)").bind(id,name,slug,actor.email),
+        env.DB.prepare("INSERT INTO tenant_branding(org_id,brand_name,primary_color) VALUES(?,?,'#2563eb')").bind(id,name),
+      ]);
+      return response({ ok: true, organization: { id, name, slug, status: 'active' } }, 201, origin);
+    } catch (error) {
+      console.error('Organization creation failed', error?.message);
+      return response({ error: 'Organization slug already exists or the organization could not be created' }, 409, origin);
+    }
+  }
   if (path === '/api/admin/users' && request.method === 'GET') {
     const actor = await getRequestAdmin(request, env);
     if (!actor || !['SUPER_ADMIN', 'ADMIN'].includes(actor.role)) return response({ error: 'Unauthorized' }, 401, origin);
@@ -253,12 +283,22 @@ export async function handleAdminRoute(request, env) {
     const email = normalizeEmail(body.email);
     const displayName = String(body.display_name || email.split('@')[0]).trim().slice(0, 100);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return response({ error: 'Enter a valid email address' }, 400, origin);
-    // Organization admins may create only subordinate admins inside their own tenant.
-    if (actor.role !== 'ADMIN') return response({ error: 'Only an organization ADMIN can create sub-admins here' }, 403, origin);
+    // SUPER_ADMIN creates an organization ADMIN; an organization ADMIN creates only a SUB_ADMIN in its own tenant.
+    let role = 'SUB_ADMIN';
+    let orgId = actor.org_id;
+    if (actor.role === 'SUPER_ADMIN') {
+      orgId = String(body.org_id || '').trim();
+      if (!orgId) return response({ error: 'Select an organization for this admin' }, 400, origin);
+      const organization = await env.DB.prepare("SELECT id FROM organizations WHERE id = ? AND status = 'active'").bind(orgId).first();
+      if (!organization) return response({ error: 'The selected organization is not active' }, 404, origin);
+      role = 'ADMIN';
+    } else if (actor.role !== 'ADMIN' || !actor.org_id) {
+      return response({ error: 'Only an organization ADMIN can create sub-admins here' }, 403, origin);
+    }
     const id = crypto.randomUUID();
     try {
-      await env.DB.prepare("INSERT INTO admins (id,email,display_name,active,role,org_id) VALUES (?,?,?,1,'SUB_ADMIN',?)").bind(id,email,displayName,actor.org_id).run();
-      return response({ ok: true, admin: { id,email,display_name:displayName,active:1,role:'SUB_ADMIN',org_id:actor.org_id } }, 201, origin);
+      await env.DB.prepare("INSERT INTO admins (id,email,display_name,active,role,org_id) VALUES (?,?,?,?,?,?)").bind(id,email,displayName,1,role,orgId).run();
+      return response({ ok: true, admin: { id,email,display_name:displayName,active:1,role,org_id:orgId } }, 201, origin);
     } catch {
       return response({ error: 'Admin already exists or could not be added' }, 409, origin);
     }
