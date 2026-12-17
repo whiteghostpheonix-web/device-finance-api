@@ -1231,9 +1231,20 @@ async function loadSchedules() {
 }
 
 function render() {
-  const unpaid = schedules.filter(s => s.status !== 'paid');
+  const unpaid = schedules.filter(s => s.status !== 'paid' && s.status !== 'superseded');
   const paid = schedules.filter(s => s.status === 'paid');
-  const totalOwed = unpaid.reduce((sum, s) => sum + (s.amount_due_ugx - (s.amount_paid_ugx || 0)), 0);
+  const totalOwed = unpaid.reduce((sum, s) => sum + Math.max(0, s.amount_due_ugx - (s.amount_paid_ugx || 0)), 0);
+
+  if (schedules.length === 0) {
+    document.getElementById('balance').innerText = 'Payment plan not assigned';
+    document.getElementById('balance').style.color = '#f59e0b';
+    document.getElementById('deposit-section').style.display = 'none';
+    document.getElementById('pay-options').style.display = 'none';
+    const progress = document.getElementById('progress-wrap');
+    progress.style.display = 'block';
+    progress.innerText = 'Your approved device payment plan has not been linked yet. Please contact the retailer or administrator to assign your plan before making a payment.';
+    return;
+  }
 
   document.getElementById('balance').innerText = 'UGX ' + formatUGX(totalOwed);
 
