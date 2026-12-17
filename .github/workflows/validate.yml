@@ -1,0 +1,21 @@
+name: Validate additive DPC backend
+
+on:
+  push:
+    branches:
+      - feature/additive-dpc-completion
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm test
+      - run: python3 test/kyc-locks.test.py
+      - run: python3 test/repayment-change.test.py
+      - run: npx esbuild src/index.js --bundle --platform=browser --format=esm --outfile=/tmp/device-finance-api.js

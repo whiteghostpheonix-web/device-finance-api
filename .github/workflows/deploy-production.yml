@@ -1,0 +1,42 @@
+name: Deploy Signal Finance API to production
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "migrations/**"
+      - "wrangler.toml"
+      - "package.json"
+      - ".github/workflows/deploy-production.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signal-finance-api-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: "0ac6749fbed6eaaf6565d84109154831"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Validate required deployment credential
+        run: test -n "$CLOUDFLARE_API_TOKEN"
+      - name: Deploy API Worker
+        run: npx wrangler deploy --config wrangler.toml
+      - name: Apply pending production D1 migrations
+        run: npx wrangler d1 migrations apply device-finance-db --remote --config wrangler.toml
+      - name: Verify production API
+        run: |
+          curl --fail --silent --show-error https://device-finance-api.whiteghostpheonix.workers.dev/health
+          curl --fail --silent --show-error https://device-finance-api.whiteghostpheonix.workers.dev/api/apk/latest
