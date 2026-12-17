@@ -522,6 +522,41 @@ export default {
         await env.DB.prepare("INSERT INTO audit_log(entity,entity_id,action,details,org_id) VALUES('repayment_change_request',?,'requested',?,?)").bind(id,JSON.stringify({device_imei:device.imei,frequency,count,first_due_date:firstDate,outstanding_balance_ugx:outstanding}),device.org_id).run();
         return json({ok:true,request_id:id,status:'pending',outstanding_balance_ugx:outstanding},201);
       }
+      if (path === '/api/admin/payments' && request.method === 'GET') {
+        if (!requestAdmin) return json({ error: 'Unauthorized' }, 401);
+        const statusFilter = String(url.searchParams.get('status') || '').trim().toLowerCase();
+        const allowedStatuses = new Set(['pending','processing','completed','failed','cancelled','rejected']);
+        if (statusFilter && !allowedStatuses.has(statusFilter)) return json({ error: 'Invalid payment status filter' }, 400);
+        const orgFilter = requestAdmin.role === 'SUPER_ADMIN' ? null : requestAdmin.org_id;
+        const [payments, totals, outstanding] = await Promise.all([
+          env.DB.prepare(`SELECT t.id,t.device_imei,t.amount_ugx,t.payment_method,t.reference,t.paid_at,t.status,t.provider,t.provider_tx_id,t.updated_at,
+            d.customer_name,d.customer_phone,d.reseller_email,c.full_name AS kyc_customer_name,
+            rc.retailer_email AS commission_retailer
+            FROM transactions t
+            LEFT JOIN devices d ON d.imei=t.device_imei AND d.org_id=t.org_id
+            LEFT JOIN (SELECT imei,org_id,MAX(id) AS max_id FROM customers GROUP BY imei,org_id) latest ON latest.imei=t.device_imei AND latest.org_id=t.org_id
+            LEFT JOIN customers c ON c.id=latest.max_id
+            LEFT JOIN retailer_device_commissions rc ON rc.device_imei=t.device_imei AND rc.org_id=t.org_id
+            WHERE (? IS NULL OR t.org_id=?) AND (?='' OR LOWER(t.status)=?)
+            ORDER BY COALESCE(t.updated_at,t.paid_at) DESC,t.id DESC LIMIT 500`).bind(orgFilter,orgFilter,statusFilter,statusFilter).all(),
+          env.DB.prepare(`SELECT
+            COALESCE(SUM(CASE WHEN status='completed' THEN amount_ugx ELSE 0 END),0) AS collected_ugx,
+            SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed_count,
+            COALESCE(SUM(CASE WHEN status IN ('pending','processing') THEN amount_ugx ELSE 0 END),0) AS pending_ugx,
+            SUM(CASE WHEN status IN ('pending','processing') THEN 1 ELSE 0 END) AS pending_count,
+            COALESCE(SUM(CASE WHEN status IN ('failed','cancelled','rejected') THEN amount_ugx ELSE 0 END),0) AS failed_ugx,
+            SUM(CASE WHEN status IN ('failed','cancelled','rejected') THEN 1 ELSE 0 END) AS failed_count
+            FROM transactions WHERE (? IS NULL OR org_id=?)`).bind(orgFilter,orgFilter).first(),
+          env.DB.prepare(`SELECT
+            COALESCE(SUM(CASE WHEN amount_due_ugx>COALESCE(amount_paid_ugx,0) THEN amount_due_ugx-COALESCE(amount_paid_ugx,0) ELSE 0 END),0) AS outstanding_ugx,
+            SUM(CASE WHEN status='overdue' AND amount_due_ugx>COALESCE(amount_paid_ugx,0) THEN 1 ELSE 0 END) AS overdue_installments
+            FROM schedules WHERE (? IS NULL OR org_id=?) AND status IN ('pending','overdue')`).bind(orgFilter,orgFilter).first()
+        ]);
+        return json({
+          summary: { ...(totals || {}), outstanding_ugx: Number(outstanding?.outstanding_ugx || 0), overdue_installments: Number(outstanding?.overdue_installments || 0) },
+          payments: (payments.results || []).map(row => ({ ...row, customer_name: row.customer_name || row.kyc_customer_name || null }))
+        });
+      }
       if (path === '/api/admin/repayment-change-requests' && request.method === 'GET') {
         await ensureRepaymentChangeRequestsTable(env);
         const rows=await env.DB.prepare(`SELECT r.*,d.customer_name,d.customer_phone,c.full_name AS kyc_customer_name,rc.retailer_email
