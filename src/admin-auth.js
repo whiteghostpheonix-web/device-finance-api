@@ -134,7 +134,7 @@ export async function getRequestAdmin(request, env) {
 }
 
 export function isAdminProtectedPath(path, _method) {
-  if (path === '/api/admin/push-token' || path === '/api/admin/repayment-change-requests' || path.startsWith('/api/admin/repayment-change-requests/')) return true;
+  if (path === '/api/admin/push-token' || path === '/api/admin/payments' || path === '/api/admin/repayment-change-requests' || path.startsWith('/api/admin/repayment-change-requests/')) return true;
   if (path.startsWith('/api/dashboard/')) return true;
   if (path === '/api/plans' || path.startsWith('/api/plans/')) return true;
   if (path === '/api/resellers' || path.startsWith('/api/resellers/')) return true;
