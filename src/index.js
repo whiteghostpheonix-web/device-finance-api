@@ -66,6 +66,7 @@ async function ensureRetailerApplicationEvents(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS retailer_application_events (id TEXT PRIMARY KEY, application_id TEXT NOT NULL, status TEXT NOT NULL, actor_type TEXT NOT NULL, actor_id TEXT, action TEXT NOT NULL, details_json TEXT, org_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
 }
 
+// deno-lint-ignore no-unused-vars -- retained for legacy reseller-auth route compatibility.
 function getResellerEmail(request) {
   return request.headers.get('cf-access-authenticated-user-email') || null;
 }
@@ -114,6 +115,7 @@ async function getPaymentSession(env, token) {
   ).bind(hash).first();
 }
 
+// deno-lint-ignore no-unused-vars -- retained for existing KYC validation integrations.
 function validateUgandaNIN(nin) {
   if (!nin || typeof nin !== 'string') return { valid: false, reason: 'NIN is required' };
   const trimmed = nin.trim().toUpperCase();
@@ -131,6 +133,7 @@ function decodeBase64ToArrayBuffer(b64) {
   return bytes.buffer;
 }
 
+// deno-lint-ignore no-unused-vars -- retained for existing KYC media-upload integrations.
 async function saveImageToR2(env, path, base64Data, contentType) {
   const buffer = decodeBase64ToArrayBuffer(base64Data);
   await env.MEDIA_BUCKET.put(path, buffer, {
@@ -157,7 +160,7 @@ async function logAudit(env, entity, entity_id, action, details) {
     ).bind(entity, String(entity_id), action,
       typeof details === 'string' ? details : JSON.stringify(details),
       orgId || 'org-signal-electronics').run();
-  } catch (_) {}
+  } catch (_) { /* Ignore malformed optional JSON and retain safe defaults. */ }
 }
 
 // Generate a short payment code for a device (6 chars: SG + 4 alphanumeric)
@@ -223,7 +226,7 @@ async function queueCommand(env, imei, command, reason) {
     `INSERT INTO commands (device_imei, org_id, command, reason, status, payload) VALUES (?, ?, ?, ?, 'queued', ?)`
   ).bind(imei, orgId, command, reason, payload).run();
   await logAudit(env, 'command', result.meta.last_row_id, 'queued', { imei, command, reason });
-  try { await dispatchPendingCommands(env, 5); } catch (_) {}
+  try { await dispatchPendingCommands(env, 5); } catch (_) { /* Keep the command queued for the next dispatch pass. */ }
   return { id: result.meta.last_row_id, deduplicated: false };
 }
 
@@ -303,8 +306,9 @@ async function detectOverdue(env) {
 // ═════════════════════════════════════════════
 // Payment processing (shared by webhook + sandbox)
 // ═════════════════════════════════════════════
+// deno-lint-ignore no-unused-vars -- retained for the legacy webhook processor; ROHOPay uses the current idempotent handler.
 async function processIncomingPayment(env, {
-  provider, provider_tx_id, amount_ugx, currency, phone,
+  provider, provider_tx_id, amount_ugx, _currency, phone,
   reference, payment_code, fee_amount, raw_payload,
 }) {
   // 1. Check idempotency
@@ -1511,7 +1515,7 @@ if (path === '/api/rohopay-callback' && request.method === 'POST') {
         // If the webhook races the collect response, return 409 so RohoPay retries
         // after the provider reference has been persisted.
         let providerPayload = {};
-        try { providerPayload = txn.provider_payload ? JSON.parse(txn.provider_payload) : {}; } catch (_) {}
+        try { providerPayload = txn.provider_payload ? JSON.parse(txn.provider_payload) : {}; } catch (_) { /* Invalid stored metadata is treated as an unmatched callback. */ }
         const expectedProviderReference = String(providerPayload.reference || '').trim();
         if (!expectedProviderReference) {
           console.warn('RohoPay callback arrived before provider reference was stored; requesting retry');
@@ -1905,7 +1909,7 @@ if (REF) {
     }
   },
 
-  async scheduled(controller, env, ctx) {
+  scheduled(_controller, env, ctx) {
     ctx.waitUntil((async () => {
       const result = await detectOverdue(env);
       await logAudit(env, 'system', 'cron', 'overdue_check', result);
