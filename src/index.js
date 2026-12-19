@@ -1,4 +1,5 @@
 import { collectPayment, verifyRohoWebhook } from './rohopay.js';
+import { isValidDeviceIdentifier } from './device-identifier.js';
 import { sendFcm } from './fcm.js';
 import { handleAdminRequest } from './admin.js';
 import { ensureAdminTables, getRequestAdmin, handleAdminRoute, isAdminProtectedPath } from './admin-auth.js';
@@ -640,16 +641,10 @@ export default {
         const orgId = requestAdmin?.org_id || 'org-signal-electronics';
         const startDate = String(body.start_date || new Date().toISOString().slice(0, 10));
 
-        // Preserve legacy Android-ID enrollment, but validate any 15-digit numeric IMEI with its Luhn check digit.
-        if (!/^[A-Za-z0-9._:-]{6,32}$/.test(imei)) return json({ error: 'Enter a valid IMEI or Android ID (6–32 letters or numbers)' }, 400);
-        if (/^\d{15}$/.test(imei)) {
-          let sum = 0;
-          for (let i = 0; i < imei.length; i++) {
-            let digit = Number(imei[imei.length - 1 - i]);
-            if (i % 2 === 1) { digit *= 2; if (digit > 9) digit -= 9; }
-            sum += digit;
-          }
-          if (sum % 10 !== 0) return json({ error: 'IMEI check digit is invalid. Scan the device label again or correct the number.' }, 400);
+        // Accept a valid 15-digit IMEI or a supported legacy Android/device ID.
+        // Numeric identifiers must be a valid IMEI or a 16-character Android ID.
+        if (!isValidDeviceIdentifier(imei)) {
+          return json({ error: 'Enter a valid 15-digit IMEI with its check digit, or a supported 16-character Android ID / alphanumeric device ID.' }, 400);
         }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || Number.isNaN(Date.parse(startDate + 'T00:00:00Z')) || new Date(startDate + 'T00:00:00.000Z').toISOString().slice(0, 10) !== startDate) {
           return json({ error: 'Enter a valid first installment date' }, 400);
