@@ -462,6 +462,12 @@ export default {
         return json({ok:true,push_registered:true});
       }
 
+      if (path === '/api/admin/notifications' && request.method === 'GET') {
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_notifications (id TEXT PRIMARY KEY, admin_email TEXT NOT NULL, org_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+        const rows = await env.DB.prepare("SELECT id,kind,message,created_at FROM admin_notifications WHERE lower(admin_email)=lower(?) ORDER BY created_at DESC LIMIT 100").bind(requestAdmin.email).all();
+        return json(rows.results || []);
+      }
+
 
 
       if (path === '/api/device/schedule-history' && request.method === 'GET') {
@@ -881,6 +887,7 @@ export default {
 
       if (path === '/api/apk/latest' && request.method === 'GET') {
         const candidates = [
+          { key: 'signal-dpc-v0.3.7.apk', version: '0.3.7', version_code: 34 },
           { key: 'signal-dpc-v0.3.6.apk', version: '0.3.6', version_code: 33 },
           { key: 'signal-dpc-v0.3.5.apk', version: '0.3.5', version_code: 32 },
           { key: 'signal-dpc-v0.3.4.apk', version: '0.3.4', version_code: 31 },

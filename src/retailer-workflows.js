@@ -84,8 +84,12 @@ export async function notifyRetailer(env,email,orgId,kind,message) {
 }
 export async function notifyAdmins(env,orgId,kind,message) {
  try {
-  const q=await env.DB.prepare("SELECT fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN') AND fcm_token IS NOT NULL").bind(orgId).all();
-  await Promise.all((q.results||[]).map(row=>sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'retailer-applications'},undefined,{title:kind,body:message}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}))));
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_notifications (id TEXT PRIMARY KEY, admin_email TEXT NOT NULL, org_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+  const q=await env.DB.prepare("SELECT email,org_id,role,fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN')").bind(orgId).all();
+  await Promise.all((q.results||[]).map(async row=>{
+   await env.DB.prepare("INSERT INTO admin_notifications(id,admin_email,org_id,kind,message) VALUES(?,?,?,?,?)").bind(crypto.randomUUID(),row.email,row.org_id||orgId,kind,message).run();
+   if(row.fcm_token) await sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'notifications'},undefined,{title:kind,body:message}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}));
+  }));
  } catch(error) { console.error('Admin notification lookup failed',{kind,message:error?.message}); }
 }
 async function retailerSession(req, env) {
