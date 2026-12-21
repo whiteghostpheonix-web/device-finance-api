@@ -887,6 +887,7 @@ export default {
 
       if (path === '/api/apk/latest' && request.method === 'GET') {
         const candidates = [
+          { key: 'signal-dpc-v0.3.8.apk', version: '0.3.8', version_code: 35 },
           { key: 'signal-dpc-v0.3.7.apk', version: '0.3.7', version_code: 34 },
           { key: 'signal-dpc-v0.3.6.apk', version: '0.3.6', version_code: 33 },
           { key: 'signal-dpc-v0.3.5.apk', version: '0.3.5', version_code: 32 },
