@@ -84,8 +84,13 @@ export async function notifyRetailer(env,email,orgId,kind,message) {
 }
 export async function notifyAdmins(env,orgId,kind,message) {
  try {
-  const q=await env.DB.prepare("SELECT fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN') AND fcm_token IS NOT NULL").bind(orgId).all();
-  await Promise.all((q.results||[]).map(row=>sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'retailer-applications'},undefined,{title:kind,body:message}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}))));
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_notifications (id TEXT PRIMARY KEY, admin_email TEXT NOT NULL, org_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+  const q=await env.DB.prepare("SELECT email,org_id,role,fcm_token FROM admins WHERE active=1 AND (org_id=? OR role='SUPER_ADMIN')").bind(orgId).all();
+  const rows=q.results||[];
+  await Promise.all(rows.map(async row=>{
+   await env.DB.prepare("INSERT INTO admin_notifications(id,admin_email,org_id,kind,message) VALUES(?,?,?,?,?)").bind(crypto.randomUUID(),row.email,row.org_id||orgId,kind,message).run();
+   if(row.fcm_token) await sendFcm(env,row.fcm_token,{type:'admin_notification',kind,title:kind,body:message,screen:'notifications'},undefined,{title:kind,body:message}).catch(error=>console.error('Admin FCM notification failed',{kind,message:error?.message}));
+  }));
  } catch(error) { console.error('Admin notification lookup failed',{kind,message:error?.message}); }
 }
 async function retailerSession(req, env) {
@@ -338,6 +343,13 @@ export async function handleRetailerWorkflowRoute(request,env) {
       customer:JSON.parse(a.customer_json),guarantors:JSON.parse(a.guarantors_json),device:{...JSON.parse(a.device_json),selling_price_ugx:a.selling_price_ugx,payment_code:a.payment_code||null,enrollment_expires_at:a.enrollment_expires_at||null},
       plan:{id:a.plan_id,plan_name:a.plan_name,has_deposit:Number(a.has_deposit)===1,deposit_amount_ugx:Number(a.deposit_amount||0),deposit_due_days:Number(a.deposit_due_days||0)},
       commission:{rate_percent:a.commission_rate_percent,commission_amount_ugx:a.estimated_commission_ugx}})),200,origin);
+   }
+   if(path==='/api/retailer/push-token'&&method==='POST'){
+    const body=await request.json().catch(()=>null);const token=String(body?.fcm_token||'').trim();
+    if(token.length<40||token.length>4096)return reply({error:'A valid Firebase device token is required'},400,origin);
+    const result=await env.DB.prepare('UPDATE resellers SET fcm_token=? WHERE lower(email)=? AND org_id=?').bind(token,email,orgId).run();
+    if(!result.meta?.changes)return reply({error:'Retailer account not found'},404,origin);
+    return reply({ok:true,push_registered:true},200,origin);
    }
    if(path==='/api/retailer/notifications'&&method==='GET'){const q=await env.DB.prepare('SELECT * FROM retailer_notifications WHERE retailer_email=? AND org_id=? ORDER BY created_at DESC LIMIT 100').bind(email,orgId).all();return reply(q.results||[],200,origin);}
    if(path==='/api/retailer/payments'&&method==='GET'){
