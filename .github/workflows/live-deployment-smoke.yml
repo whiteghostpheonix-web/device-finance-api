@@ -1,0 +1,41 @@
+name: Verify live Signal production endpoints
+
+on:
+  push:
+    branches:
+      - test/live-signal-deployment-smoke-2026-12-21
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify live API health and published DPC release
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS https://device-finance-api.whiteghostpheonix.workers.dev/health | jq -e '.status == "ok"'
+          release="$(curl -fsS https://device-finance-api.whiteghostpheonix.workers.dev/api/apk/latest)"
+          echo "$release" | jq -e '.version == "0.3.7" and .version_code == 34 and (.sha256 | test("^[0-9a-fA-F]{64}$"))'
+      - name: Verify Admin notification API is authenticated
+        shell: bash
+        run: |
+          set -euo pipefail
+          code="$(curl -sS -o /tmp/admin-notifications.json -w '%{http_code}' https://device-finance-api.whiteghostpheonix.workers.dev/api/admin/notifications)"
+          test "$code" = "401"
+      - name: Verify live Admin portal push assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS https://signal-admin.whiteghostpheonix.workers.dev/ | grep -q 'notifications-overlay.js'
+          curl -fsS https://signal-admin.whiteghostpheonix.workers.dev/notifications-overlay.js | grep -q 'signal_admin_token'
+          curl -fsS https://signal-admin.whiteghostpheonix.workers.dev/service-worker.js | grep -q 'firebase-messaging-compat.js'
+      - name: Verify live Retailer portal push assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS https://retailers-dashboard.whiteghostpheonix.workers.dev/ | grep -q 'notifications-overlay.js'
+          curl -fsS https://retailers-dashboard.whiteghostpheonix.workers.dev/notifications-overlay.js | grep -q 'retailer_token'
+          curl -fsS https://retailers-dashboard.whiteghostpheonix.workers.dev/service-worker.js | grep -q 'firebase-messaging-compat.js'
