@@ -462,6 +462,12 @@ export default {
         return json({ok:true,push_registered:true});
       }
 
+      if (path === '/api/admin/notifications' && request.method === 'GET') {
+        await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_notifications (id TEXT PRIMARY KEY, admin_email TEXT NOT NULL, org_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+        const rows = await env.DB.prepare("SELECT id,kind,message,created_at FROM admin_notifications WHERE lower(admin_email)=lower(?) ORDER BY created_at DESC LIMIT 100").bind(requestAdmin.email).all();
+        return json(rows.results || []);
+      }
+
 
 
       if (path === '/api/device/schedule-history' && request.method === 'GET') {
